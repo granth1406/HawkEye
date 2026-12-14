@@ -1,0 +1,433 @@
+#!/usr/bin/env node
+/**
+ * HawkEye end-to-end smoke test.
+ *
+ * Starts the API against a throwaway database, with the third-party security
+ * APIs (VirusTotal, Google Safe Browsing, HaveIBeenPwned, Pwned Passwords)
+ * replaced by a local stub, then exercises every route: auth, file/URL/password/
+ * email scans, stats, and the whole 2FA lifecycle.
+ *
+ * Usage:
+ *   node scripts/smoke-test.js            # needs a MongoDB reachable via MONGO_URI
+ *   MONGO_URI=mongodb://127.0.0.1:27017/hawkeye_smoke node scripts/smoke-test.js
+ *
+ * Exit code 0 = everything passed.
+ */
+require('dotenv').config();
+
+const http = require('http');
+const crypto = require('crypto');
+const { spawn } = require('child_process');
+const path = require('path');
+const mongoose = require('mongoose');
+const speakeasy = require('speakeasy');
+
+const ROOT = path.join(__dirname, '..');
+const STUB_PORT = 5098;
+const API_PORT = 5099;
+const NOKEY_PORT = 5100;
+
+const BASE = `http://127.0.0.1:${API_PORT}`;
+const MONGO_URI = process.env.MONGO_URI || 'mongodb://127.0.0.1:27017/hawkeye_smoke';
+const JWT_SECRET = 'smoke-test-jwt-secret';
+const ENCRYPTION_KEY = 'smoke-test-encryption-key-32chars!';
+
+// The test decrypts the pending 2FA secret, so it has to share the server's key.
+process.env.ENCRYPTION_KEY = ENCRYPTION_KEY;
+process.env.JWT_SECRET = JWT_SECRET;
+
+const results = [];
+function check(name, ok, detail) {
+  results.push({ name, ok, detail });
+  console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${ok || !detail ? '' : `  -> ${detail}`}`);
+}
+
+async function req(method, urlPath, { token, body, form, raw } = {}) {
+  const headers = {};
+  if (token) headers.Authorization = `Bearer ${token}`;
+  let payload;
+  if (form) {
+    payload = form;
+  } else if (body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    payload = JSON.stringify(body);
+  }
+  const res = await fetch(`${BASE}${urlPath}`, { method, headers, body: payload });
+  const text = await res.text();
+  let json;
+  try {
+    json = text ? JSON.parse(text) : null;
+  } catch (e) {
+    json = raw ? text : null;
+  }
+  return { status: res.status, body: json, text };
+}
+
+// ---------------------------------------------------------------- stub APIs
+const sha1 = (s) => crypto.createHash('sha1').update(s).digest('hex').toUpperCase();
+
+function startStub() {
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url, `http://127.0.0.1:${STUB_PORT}`);
+    const send = (status, obj) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(obj === undefined ? '' : JSON.stringify(obj));
+    };
+
+    // Always drain the request body before answering, like a real server would.
+    let raw = '';
+    req.on('data', (c) => (raw += c));
+    req.on('end', () => {
+      // VirusTotal: hash lookup always misses so the upload path is exercised
+      if (url.pathname.startsWith('/vt/files/')) return send(404, { error: { code: 'NotFoundError' } });
+      if (url.pathname === '/vt/files') return send(200, { data: { type: 'analysis', id: 'analysis-file-1' } });
+      if (url.pathname === '/vt/analyses/analysis-file-1')
+        return send(200, {
+          data: {
+            attributes: {
+              status: 'completed',
+              stats: { malicious: 3, suspicious: 0, undetected: 60, harmless: 0, timeout: 0 },
+            },
+          },
+        });
+      if (url.pathname === '/vt/urls') return send(200, { data: { type: 'analysis', id: 'analysis-url-1' } });
+      if (url.pathname === '/vt/analyses/analysis-url-1')
+        return send(200, {
+          data: {
+            attributes: {
+              status: 'completed',
+              stats: { malicious: 0, suspicious: 0, undetected: 70, harmless: 0, timeout: 0 },
+            },
+          },
+        });
+
+      // Google Safe Browsing: threat only for URLs containing "malware"
+      if (url.pathname === '/safe/threatMatches:find') {
+        let target = '';
+        try {
+          target = JSON.parse(raw).threatInfo.threatEntries[0].url;
+        } catch (e) {}
+        if (String(target).includes('malware')) {
+          return send(200, { matches: [{ threatType: 'MALWARE', platformType: 'ANY_PLATFORM', threat: { url: target } }] });
+        }
+        // Safe Browsing answers 204 with no body when nothing matches
+        res.writeHead(204);
+        return res.end();
+      }
+
+      // HaveIBeenPwned breached account
+      if (url.pathname === '/hibp/breachedaccount') {
+        const account = url.searchParams.get('account') || '';
+        if (account.includes('pwned')) {
+          return send(200, [
+            { Name: 'Adobe', Title: 'Adobe', BreachDate: '2013-10-04', Description: 'Adobe breach' },
+            { Name: 'LinkedIn', Title: 'LinkedIn', BreachDate: '2012-05-05', Description: 'LinkedIn breach' },
+          ]);
+        }
+        return send(404, {});
+      }
+
+      // Pwned Passwords range: reports the known test password as breached
+      if (url.pathname.startsWith('/pwned/range/')) {
+        const full = sha1('password123');
+        const prefix = url.pathname.split('/').pop();
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        if (full.slice(0, 5) === prefix) {
+          return res.end(`${full.slice(5)}:12345\r\n0000000000000000000000000000000000A:3\r\n`);
+        }
+        return res.end('0000000000000000000000000000000000A:3\r\n');
+      }
+
+      send(404, { error: 'stub: no route' });
+    });
+  });
+  return new Promise((resolve) => server.listen(STUB_PORT, '127.0.0.1', () => resolve(server)));
+}
+
+function startApi(port, extraEnv = {}) {
+  const env = {
+    ...process.env,
+    PORT: String(port),
+    MONGO_URI,
+    JWT_SECRET,
+    ENCRYPTION_KEY,
+    VT_API_KEY: 'stub-vt-key',
+    GOOGLE_API_KEY: 'stub-google-key',
+    HIBP_API_KEY: 'stub-hibp-key',
+    VT_API_BASE: `http://127.0.0.1:${STUB_PORT}/vt`,
+    SAFE_BROWSING_BASE: `http://127.0.0.1:${STUB_PORT}/safe`,
+    HIBP_API_BASE: `http://127.0.0.1:${STUB_PORT}/hibp`,
+    PWNED_PASSWORDS_BASE: `http://127.0.0.1:${STUB_PORT}/pwned`,
+    VT_POLL_DELAY_MS: '5',
+    VT_POLL_RETRIES: '3',
+    ...extraEnv,
+  };
+  const child = spawn(process.execPath, ['index.js'], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  child.stdout.on('data', (d) => process.env.SMOKE_VERBOSE && process.stdout.write(`[api] ${d}`));
+  child.stderr.on('data', (d) => process.env.SMOKE_VERBOSE && process.stderr.write(`[api] ${d}`));
+  return child;
+}
+
+async function waitForHealth(port, timeoutMs = 20000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/health`);
+      if (res.ok) return true;
+    } catch (e) {}
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  return false;
+}
+
+async function main() {
+  const stub = await startStub();
+  let api = startApi(API_PORT);
+  const ok = await waitForHealth(API_PORT);
+  check('server starts and /api/health responds', ok);
+  if (!ok) throw new Error('server did not become healthy');
+
+  await mongoose.connect(MONGO_URI);
+  const User = require('../models/User');
+  const ScanReport = require('../models/ScanReport');
+  await User.deleteMany({});
+  await ScanReport.deleteMany({});
+
+  const email = `smoke_${Date.now()}@example.com`;
+  const password = 'Str0ng!Passw0rd';
+
+  // ---- auth
+  let r = await req('POST', '/api/auth/register', { body: { name: 'Smoke Test', email, password } });
+  check('POST /api/auth/register creates a user', r.status === 200 && !!r.body?.id, `${r.status} ${r.text}`);
+
+  r = await req('POST', '/api/auth/register', { body: { name: 'Smoke Test', email, password } });
+  check('duplicate register is rejected', r.status === 400, `${r.status}`);
+
+  r = await req('POST', '/api/auth/login', { body: { email, password: 'wrong-password' } });
+  check('login with wrong password is rejected', r.status === 400, `${r.status}`);
+
+  r = await req('POST', '/api/auth/login', { body: { email, password } });
+  const token = r.body?.token;
+  check('login returns a JWT', r.status === 200 && !!token, `${r.status} ${r.text}`);
+
+  r = await req('GET', '/api/auth/stats');
+  check('stats requires auth', r.status === 401, `${r.status}`);
+
+  r = await req('GET', '/api/auth/stats', { token });
+  check('stats starts empty', r.status === 200 && r.body?.totalScans === 0, `${r.status} ${r.text}`);
+
+  // ---- password scanner
+  r = await req('POST', '/api/password/check', { token, body: { password: 'password123' } });
+  check(
+    'POST /api/password/check flags a breached password',
+    r.status === 200 && r.body?.breached === true && r.body?.breachCount === 12345,
+    `${r.status} ${r.text}`
+  );
+
+  r = await req('POST', '/api/password/check', { token, body: { password: 'zQ7!vT2#pL9$wR4x' } });
+  check('unbreached password is reported safe', r.status === 200 && r.body?.breached === false, `${r.status} ${r.text}`);
+
+  r = await req('POST', '/api/password/check-multiple', {
+    token,
+    body: { passwords: ['password123', 'zQ7!vT2#pL9$wR4x'] },
+  });
+  check(
+    'POST /api/password/check-multiple checks a batch',
+    r.status === 200 && r.body?.total === 2 && r.body?.breached === 1,
+    `${r.status} ${r.text}`
+  );
+
+  r = await req('GET', '/api/password/breach-details', { token });
+  check('GET /api/password/breach-details responds', r.status === 200, `${r.status}`);
+
+  // ---- url scanner
+  r = await req('POST', '/api/url/scan', { token, body: { url: 'https://example.com' } });
+  check(
+    'POST /api/url/scan returns a verdict for a clean URL',
+    r.status === 200 && r.body?.verdict === 'safe',
+    `${r.status} ${r.text}`
+  );
+
+  r = await req('POST', '/api/url/scan', { token, body: { url: 'http://malware.example.com/payload' } });
+  check(
+    'Safe Browsing match produces a malicious verdict',
+    r.status === 200 && r.body?.verdict === 'malicious',
+    `${r.status} ${r.text}`
+  );
+
+  r = await req('POST', '/api/url/scan', { token, body: { url: 'not-a-url' } });
+  check('invalid URL is rejected', r.status === 400, `${r.status}`);
+
+  r = await req('POST', '/api/url/scan', { token, body: { url: 'javascript:alert(1)' } });
+  check('non-http URL scheme is rejected', r.status === 400, `${r.status}`);
+
+  // ---- file scanner
+  const form = new FormData();
+  form.append('file', new Blob([Buffer.from('EICAR-ish smoke test payload')]), 'sample.txt');
+  r = await req('POST', '/api/scan/file', { token, form });
+  check(
+    'POST /api/scan/file scans an upload',
+    r.status === 200 && r.body?.verdict === 'malicious' && !!r.body?.hash,
+    `${r.status} ${r.text}`
+  );
+
+  r = await req('POST', '/api/scan/file', { form });
+  check('file scan requires auth', r.status === 401, `${r.status}`);
+
+  // ---- email breach check
+  r = await req('POST', '/api/auth/check-email-breach', { token, body: { email: 'pwned@example.com' } });
+  check(
+    'POST /api/auth/check-email-breach reports breaches',
+    r.status === 200 && r.body?.breached === true && r.body?.breachCount === 2,
+    `${r.status} ${r.text}`
+  );
+
+  r = await req('POST', '/api/auth/check-email-breach', { token, body: { email: 'bad@@example.com' } });
+  check('invalid email is rejected', r.status === 400, `${r.status}`);
+
+  r = await req('GET', '/api/auth/email-history', { token });
+  check(
+    'email check is stored with its breach count',
+    r.status === 200 && r.body?.history?.[0]?.breachCount === 2,
+    `${r.status} ${r.text}`
+  );
+
+  // ---- stats now reflect every scan type
+  r = await req('GET', '/api/auth/stats', { token });
+  const stats = r.body || {};
+  check(
+    'stats counts each scan type',
+    stats.filesScanned === 1 && stats.urlsScanned === 2 && stats.passwordsChecked === 3 && stats.emailsChecked === 1,
+    JSON.stringify({ f: stats.filesScanned, u: stats.urlsScanned, p: stats.passwordsChecked, e: stats.emailsChecked })
+  );
+  check('stats history includes the email check', (stats.history || []).some((h) => h.type === 'Email'), JSON.stringify(stats.history?.map((h) => h.type)));
+
+  // ---- 2FA lifecycle
+  r = await req('POST', '/api/2fa/initiate', { token });
+  const backupCodes = r.body?.backupCodes || [];
+  check(
+    'POST /api/2fa/initiate returns a QR code and backup codes',
+    r.status === 200 && String(r.body?.qrCode || '').startsWith('data:image') && backupCodes.length === 10,
+    `${r.status} ${r.text?.slice(0, 120)}`
+  );
+
+  const user = await User.findOne({ email });
+  check('pending 2FA secret is stored server-side', !!user?.twoFactorPendingSecret);
+
+  const { decryptData } = require('../utils/twoFactorAuth');
+  const pendingSecret = decryptData(user.twoFactorPendingSecret);
+  const totp = () => speakeasy.totp({ secret: pendingSecret, encoding: 'base32' });
+
+  r = await req('POST', '/api/2fa/verify', { token, body: { token: '000000', backupCodes } });
+  check('wrong 2FA code does not enable 2FA', r.status === 400, `${r.status}`);
+
+  r = await req('POST', '/api/2fa/verify', { token, body: { token: totp(), backupCodes } });
+  check('correct 2FA code enables 2FA', r.status === 200, `${r.status} ${r.text}`);
+  check('verify returns the backup codes that were stored', (r.body?.backupCodes || []).length === 10, JSON.stringify(r.body?.backupCodes));
+
+  r = await req('GET', '/api/2fa/status', { token });
+  check(
+    'GET /api/2fa/status reports enabled with 10 backup codes',
+    r.status === 200 && r.body?.twoFactorEnabled === true && r.body?.backupCodesRemaining === 10,
+    `${r.status} ${r.text}`
+  );
+
+  r = await req('POST', '/api/auth/login', { body: { email, password } });
+  check('login now demands the 2FA code', r.status === 200 && r.body?.requiresTwoFactor === true, `${r.status} ${r.text}`);
+  const pendingUserId = r.body?.userId;
+
+  r = await req('POST', '/api/2fa/verify-login', { body: { userId: pendingUserId, token: '111111' } });
+  check('wrong 2FA login code is rejected', r.status === 401, `${r.status}`);
+
+  r = await req('POST', '/api/2fa/verify-login', { body: { userId: pendingUserId, token: totp() } });
+  const twoFaToken = r.body?.token;
+  check('2FA login with a TOTP code returns a JWT', r.status === 200 && !!twoFaToken, `${r.status} ${r.text}`);
+
+  r = await req('POST', '/api/2fa/verify-login', { body: { userId: pendingUserId, token: backupCodes[0], useBackupCode: true } });
+  check('backup code can be used to log in', r.status === 200 && !!r.body?.token, `${r.status} ${r.text}`);
+
+  r = await req('POST', '/api/2fa/verify-login', { body: { userId: pendingUserId, token: backupCodes[0], useBackupCode: true } });
+  check('a used backup code cannot be reused', r.status === 401, `${r.status}`);
+
+  r = await req('POST', '/api/2fa/regenerate-codes', { token: twoFaToken, body: { password: 'wrong' } });
+  check('regenerating backup codes needs the account password', r.status === 401, `${r.status}`);
+
+  r = await req('POST', '/api/2fa/regenerate-codes', { token: twoFaToken, body: { password } });
+  check('backup codes can be regenerated', r.status === 200 && (r.body?.backupCodes || []).length === 10, `${r.status} ${r.text}`);
+
+  r = await req('POST', '/api/2fa/disable', { token: twoFaToken, body: { password: 'wrong' } });
+  check('disabling 2FA needs the account password', r.status === 401, `${r.status}`);
+
+  r = await req('POST', '/api/2fa/disable', { token: twoFaToken, body: { password } });
+  check('2FA can be disabled', r.status === 200, `${r.status} ${r.text}`);
+
+  r = await req('GET', '/api/2fa/status', { token });
+  check('2FA status is disabled afterwards', r.body?.twoFactorEnabled === false, `${r.status} ${r.text}`);
+
+  // ---- unknown API route
+  r = await req('GET', '/api/does-not-exist');
+  check('unknown API route returns JSON 404', r.status === 404 && !!r.body?.error, `${r.status} ${r.text}`);
+
+  // ---- graceful behaviour with no third-party keys
+  api.kill();
+  await new Promise((r) => setTimeout(r, 500));
+  const api2 = startApi(NOKEY_PORT, { VT_API_KEY: '', GOOGLE_API_KEY: '', HIBP_API_KEY: '' });
+  const ok2 = await waitForHealth(NOKEY_PORT);
+  check('server starts without any third-party API keys', ok2);
+
+  const post2 = async (p, opts) => {
+    const res = await fetch(`http://127.0.0.1:${NOKEY_PORT}${p}`, opts);
+    return { status: res.status, body: await res.json().catch(() => null) };
+  };
+  const login2 = await post2('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email, password }),
+  });
+  const token2 = login2.body?.token;
+
+  const form2 = new FormData();
+  form2.append('file', new Blob([Buffer.from('no key')]), 'nokey.txt');
+  const fileNoKey = await post2('/api/scan/file', { method: 'POST', headers: { Authorization: `Bearer ${token2}` }, body: form2 });
+  check('file scan explains a missing VT key instead of crashing', fileNoKey.status === 503 && /VT_API_KEY/.test(fileNoKey.body?.details || ''), JSON.stringify(fileNoKey));
+
+  const urlNoKey = await post2('/api/url/scan', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token2}` },
+    body: JSON.stringify({ url: 'https://example.com' }),
+  });
+  check('URL scan explains missing keys', urlNoKey.status === 503, JSON.stringify(urlNoKey));
+
+  const emailNoKey = await post2('/api/auth/check-email-breach', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token2}` },
+    body: JSON.stringify({ email: 'someone@example.com' }),
+  });
+  check('email breach check explains a missing HIBP key', emailNoKey.status === 503, JSON.stringify(emailNoKey));
+
+  api2.kill();
+
+  // ---- cleanup
+  await User.deleteMany({});
+  await ScanReport.deleteMany({});
+  await mongoose.connection.dropDatabase();
+  await mongoose.disconnect();
+  stub.close();
+
+  const failed = results.filter((x) => !x.ok);
+  console.log(`\n${results.length - failed.length}/${results.length} checks passed`);
+  if (failed.length) {
+    console.log('Failed checks:');
+    failed.forEach((f) => console.log(` - ${f.name}: ${f.detail || ''}`));
+    process.exit(1);
+  }
+  process.exit(0);
+}
+
+main().catch(async (err) => {
+  console.error('SMOKE TEST ERROR:', err);
+  try {
+    await mongoose.disconnect();
+  } catch (e) {}
+  process.exit(1);
+});

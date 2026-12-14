@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.env
+.env.local
+server/.env
+client/node_modules/
+server/uploads/
+server/scripts/scan_reports.json
+.DS_Store
+*.log
