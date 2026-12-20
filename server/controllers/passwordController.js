@@ -74,7 +74,24 @@ exports.checkPassword = async (req, res) => {
     });
   } catch (err) {
     console.error('Password check error:', err);
-    res.status(500).json({ error: 'Password check failed', details: err.message });
+    if (err.code === 'ECONNABORTED') {
+      return res.status(504).json({
+        error: 'The breach database did not answer in time. Try again.',
+        code: 'PWNED_TIMEOUT',
+      });
+    }
+    const status = err.response && err.response.status;
+    if (status === 429) {
+      return res.status(429).json({
+        error: 'The breach database is rate limiting this server. Wait a minute and try again.',
+        code: 'PWNED_RATE_LIMITED',
+      });
+    }
+    res.status(502).json({
+      error: 'The breach database could not be reached. Try again shortly.',
+      code: 'PWNED_UPSTREAM',
+      details: err.message,
+    });
   }
 };
 
@@ -155,22 +172,6 @@ exports.checkMultiplePasswords = async (req, res) => {
   } catch (err) {
     console.error('Bulk password check error:', err);
     res.status(500).json({ error: 'Bulk password check failed' });
-  }
-};
-
-/**
- * Get breach details (requires premium API key from HaveIBeenPwned)
- */
-exports.getBreachDetails = async (req, res) => {
-  try {
-    // This requires HIBP premium account
-    // For now, return general information
-    res.json({
-      message: 'Breach details API requires premium HaveIBeenPwned account',
-      info: 'You can check individual breaches at https://haveibeenpwned.com/PwnedWebsites'
-    });
-  } catch (err) {
-    res.status(500).json({ error: 'Failed to get breach details' });
   }
 };
 

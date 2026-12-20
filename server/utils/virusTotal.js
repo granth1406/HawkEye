@@ -6,75 +6,83 @@ const { URLSearchParams } = require('url');
 
 const API = process.env.VT_API_BASE || 'https://www.virustotal.com/api/v3';
 
+/**
+ * A VirusTotal call that failed in a way the caller has to tell the user about.
+ * `kind` is what the API layer maps to a status and a message, so a rate limit
+ * never gets reported as "the upload failed".
+ */
+class VirusTotalError extends Error {
+    constructor(kind, message, status) {
+        super(message);
+        this.name = 'VirusTotalError';
+        this.kind = kind;
+        this.status = status;
+    }
+}
+
 function apiKey() {
-  return process.env.VT_API_KEY;
+    return process.env.VT_API_KEY;
 }
 
 /**
- * Generic axios request wrapper to handle common VirusTotal API errors.
- * Logs errors (except 404) and returns null on any failure.
+ * Generic axios request wrapper.
+ * Returns the response body on success, null when VirusTotal answers 404 (which
+ * for a hash lookup just means "not cached yet"), and throws VirusTotalError for
+ * everything else.
  */
 async function vtRequest(method, endpoint, config = {}) {
     const key = apiKey();
     if (!key) {
-        console.error('[VirusTotal] VT_API_KEY is not set - skipping request to', endpoint);
-        return null;
+        throw new VirusTotalError('not_configured', 'VT_API_KEY is not set on this server.', 503);
     }
 
-    try {
-        const url = `${API}${endpoint}`;
-        const headers = { 'x-apikey': key, ...config.headers };
-        const timeout = config.timeout || 15000; // 15 second timeout
+    const url = `${API}${endpoint}`;
+    const headers = { 'x-apikey': key, ...config.headers };
+    const timeout = config.timeout || 15000;
 
-        const res = await axios({
-            method,
-            url,
-            timeout,
-            ...config,
-            headers,
-        });
+    try {
+        const res = await axios({ method, url, timeout, ...config, headers });
         return res.data;
     } catch (e) {
-        if (e.code === 'ECONNABORTED') {
-            console.error(`[VirusTotal API Timeout] ${e.config.url}: Request timed out after ${e.config.timeout}ms`);
-        } else if (e.response && e.response.status !== 404) {
-            console.error(`[VirusTotal API Error ${e.response.status}] ${e.config.url}:`, e.response.data?.error || e.message);
-        } else if (!e.response) {
-            console.error('[VirusTotal Network Error]:', e.message);
+        if (e.response) {
+            const status = e.response.status;
+            if (status === 404) return null;
+            if (status === 429) {
+                throw new VirusTotalError(
+                    'rate_limited',
+                    'VirusTotal rate limit reached. The free tier allows 4 requests a minute.',
+                    429
+                );
+            }
+            if (status === 401 || status === 403) {
+                throw new VirusTotalError('unauthorized', 'VirusTotal rejected this server\'s API key.', 502);
+            }
+            throw new VirusTotalError('upstream', `VirusTotal answered ${status}.`, 502);
         }
-
-        // Return null for 404 (Not Found) or any other API error
-        return null;
+        if (e.code === 'ECONNABORTED') {
+            throw new VirusTotalError('timeout', 'VirusTotal did not answer in time.', 504);
+        }
+        throw new VirusTotalError('network', 'Could not reach VirusTotal.', 502);
     }
 }
 
-/**
- * Look up a file hash (SHA256, SHA1, or MD5) in VirusTotal.
- */
+/** Look up a file hash. null means "not in VirusTotal yet", not a failure. */
 async function lookupHash(hash) {
-    // If the hash is not found, vtRequest will return null
     return vtRequest('get', `/files/${hash}`);
 }
 
-/**
- * Upload a file to VirusTotal for analysis.
- */
 async function uploadFile(filePath) {
     const form = new FormData();
     form.append('file', fs.createReadStream(filePath));
 
     return vtRequest('post', `/files`, {
         data: form,
-        // The form boundary must be included in the headers
         headers: { ...form.getHeaders() },
         maxContentLength: Infinity,
         maxBodyLength: Infinity
     });
 }
 
-/**
- * Submit a URL for scanning/re-scanning (returns analysis ID or object).
- */
 async function submitUrl(url) {
     const params = new URLSearchParams();
     params.append('url', url);
@@ -85,11 +93,15 @@ async function submitUrl(url) {
     });
 }
 
-/**
- * Get the analysis report for a given analysis ID.
- */
 async function getAnalysis(analysisIdOrResource) {
     return vtRequest('get', `/analyses/${analysisIdOrResource}`);
 }
 
-module.exports = { lookupHash, uploadFile, submitUrl, getAnalysis, isConfigured: () => Boolean(apiKey()) };
+module.exports = {
+    lookupHash,
+    uploadFile,
+    submitUrl,
+    getAnalysis,
+    isConfigured: () => Boolean(apiKey()),
+    VirusTotalError,
+};

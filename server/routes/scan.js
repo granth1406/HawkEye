@@ -2,7 +2,7 @@ const express = require("express");
 const path = require("path");
 const fs = require("fs");
 const multer = require("multer");
-const { scanFile } = require("../controllers/scanController.js");
+const { scanFile, scanFileStatus } = require("../controllers/scanController.js");
 const { verifyToken } = require("../middleware/auth.js");
 
 const router = express.Router();
@@ -17,5 +17,7 @@ const upload = multer({
 });
 
 router.post("/file", verifyToken, upload.single("file"), scanFile);
+// Poll one analysis: 202 while VirusTotal is still working, 200 once it has a verdict.
+router.get("/file/:id", verifyToken, scanFileStatus);
 
 module.exports = router;

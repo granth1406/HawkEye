@@ -3,6 +3,7 @@ const express = require('express');
 const router = express.Router();
 const twoFactorController = require('../controllers/twoFactorController');
 const { verifyToken } = require('../middleware/auth');
+const { twoFactorLimiter } = require('../middleware/rateLimits');
 
 /**
  * Initialize 2FA setup (GET QR code and backup codes)
@@ -20,13 +21,21 @@ router.post('/verify', verifyToken, twoFactorController.verify2FA);
  * Verify 2FA token during login
  * POST /api/2fa/verify-login
  */
-router.post('/verify-login', twoFactorController.verify2FALogin);
+// Unauthenticated by design (the user has a password but no session yet), so it
+// gets the strict limiter as well as the per-account lockout in the controller.
+router.post('/verify-login', twoFactorLimiter, twoFactorController.verify2FALogin);
 
 /**
  * Get 2FA status
  * GET /api/2fa/status
  */
 router.get('/status', verifyToken, twoFactorController.get2FAStatus);
+
+/**
+ * Remember "not now" for the enable offer
+ * POST /api/2fa/dismiss-prompt
+ */
+router.post('/dismiss-prompt', verifyToken, twoFactorController.dismissPrompt);
 
 /**
  * Disable 2FA

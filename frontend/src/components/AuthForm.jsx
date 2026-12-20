@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react'
 import TwoFactorLogin from './TwoFactorLogin'
 import { API_BASE, GOOGLE_CLIENT_ID } from '../lib/api'
 
-export default function AuthForm({ onSuccess }) {
+export default function AuthForm({ onSuccess, onNeedsVerification }) {
   const [loading, setLoading] = useState(false)
   const [activeTab, setActiveTab] = useState('login')
   const [message, setMessage] = useState(null)
@@ -100,10 +100,15 @@ export default function AuthForm({ onSuccess }) {
       const data = await response.json()
 
       if (response.ok) {
-        showMessage('Account created! Now login with your credentials.', 'success')
         setRegName('')
         setRegEmail('')
         setRegPassword('')
+        // The account exists but is not usable until the emailed code is entered.
+        if (data.verificationPending && onNeedsVerification) {
+          onNeedsVerification(data.email || regEmail)
+          return
+        }
+        showMessage('Account created! Now login with your credentials.', 'success')
         setActiveTab('login')
       } else {
         showMessage(data.error || 'Registration failed', 'error')
@@ -148,6 +153,9 @@ export default function AuthForm({ onSuccess }) {
           setLoginPassword('')
           onSuccess(data.token, data.user.email)
         }
+      } else if (response.status === 403 && data.code === 'EMAIL_NOT_VERIFIED' && onNeedsVerification) {
+        // The address is real but unverified: send them to the code screen.
+        onNeedsVerification(data.email || loginEmail)
       } else {
         showMessage(data.error || 'Login failed', 'error')
       }
@@ -179,138 +187,141 @@ export default function AuthForm({ onSuccess }) {
       ) : (
         <div className="space-y-4">
           {message && (
-            <div className={`p-3 rounded-lg text-sm font-medium ${
-              message.type === 'success'
-                ? 'bg-green-500/20 text-green-200 border border-green-500/50 shadow-lg shadow-green-500/10'
-                : 'bg-red-500/20 text-red-200 border border-red-500/50 shadow-lg shadow-red-500/10'
-            }`}>
+            <div
+              role="alert"
+              className={`px-3 py-2 rounded-md border font-mono text-[11px] ${
+                message.type === 'success'
+                  ? 'bg-accent-500/10 text-accent-300 border-accent-600/40'
+                  : 'bg-red-500/10 text-red-200 border-red-500/40'
+              }`}
+            >
               {message.text}
             </div>
           )}
 
-        <div className="flex gap-1 bg-gray-800/50 p-1 rounded-lg">
-          <button
-            onClick={() => setActiveTab('login')}
-            className={`flex-1 px-4 py-2 font-semibold transition-all rounded text-sm ${
-              activeTab === 'login'
-                ? 'bg-gradient-to-r from-cyan-500 to-blue-500 text-white shadow-lg shadow-cyan-500/25'
-                : 'text-gray-400 hover:text-gray-300'
-            }`}
-          >
-            Login
-          </button>
-          <button
-            onClick={() => setActiveTab('register')}
-            className={`flex-1 px-4 py-2 font-semibold transition-all rounded text-sm ${
-              activeTab === 'register'
-                ? 'bg-gradient-to-r from-cyan-500 to-blue-500 text-white shadow-lg shadow-cyan-500/25'
-                : 'text-gray-400 hover:text-gray-300'
-            }`}
-          >
-            Register
-          </button>
-        </div>
+          <div className="flex items-center gap-0.5 bg-ink-950 border border-line-strong rounded-md p-[3px]" role="tablist" aria-label="Sign in or sign up">
+            {[
+              ['login', 'Login'],
+              ['register', 'Signup'],
+            ].map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                role="tab"
+                aria-selected={activeTab === id}
+                onClick={() => setActiveTab(id)}
+                className={`flex-1 px-3 py-[7px] rounded font-mono text-[10.5px] uppercase tracking-[0.1em] transition-colors ${
+                  activeTab === id ? 'bg-accent-500 text-[#06120b] font-semibold' : 'text-ink-400 hover:text-ink-200'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
 
-        {/* Login Tab */}
-        {activeTab === 'login' && (
-          <form onSubmit={handleLogin} className="space-y-3">
-            <div>
-              <label className="block text-gray-300 text-xs mb-1 font-medium">Email</label>
-              <input
-                type="email"
-                placeholder="you@example.com"
-                value={loginEmail}
-                onChange={(e) => setLoginEmail(e.target.value)}
-                className="w-full px-3 py-2 bg-gray-700/50 border border-gray-600 rounded-lg text-white placeholder-gray-500 focus:border-cyan-500 focus:ring-2 focus:ring-cyan-500/30 outline-none transition-all hover:border-gray-500 text-sm"
-              />
-            </div>
+          {activeTab === 'login' && (
+            <form onSubmit={handleLogin} className="space-y-3">
+              <div>
+                <label htmlFor="login-email" className="label-mono block mb-1">Email</label>
+                <input
+                  id="login-email"
+                  type="email"
+                  placeholder="you@example.com"
+                  value={loginEmail}
+                  onChange={(e) => setLoginEmail(e.target.value)}
+                  className="field text-[13px]"
+                />
+              </div>
 
-            <div>
-              <label className="block text-gray-300 text-xs mb-1 font-medium">Password</label>
-              <input
-                type="password"
-                placeholder="••••••••"
-                value={loginPassword}
-                onChange={(e) => setLoginPassword(e.target.value)}
-                className="w-full px-3 py-2 bg-gray-700/50 border border-gray-600 rounded-lg text-white placeholder-gray-500 focus:border-cyan-500 focus:ring-2 focus:ring-cyan-500/30 outline-none transition-all hover:border-gray-500 text-sm"
-              />
-            </div>
+              <div>
+                <label htmlFor="login-password" className="label-mono block mb-1">Password</label>
+                <input
+                  id="login-password"
+                  type="password"
+                  placeholder="••••••••"
+                  value={loginPassword}
+                  onChange={(e) => setLoginPassword(e.target.value)}
+                  className="field text-[13px]"
+                />
+              </div>
 
-            <button
-              type="submit"
-              disabled={loading}
-              className="w-full bg-gradient-to-r from-cyan-500 to-blue-500 text-white font-semibold py-2 rounded-lg hover:shadow-lg hover:shadow-cyan-500/40 transition-all disabled:opacity-50 disabled:cursor-not-allowed text-sm"
-            >
-              {loading ? 'Logging in...' : 'Login'}
-            </button>
+              <button
+                type="submit"
+                disabled={loading}
+                className="btn-accent w-full py-2 font-mono text-[11px] uppercase tracking-[0.12em]"
+              >
+                {loading ? 'Signing in…' : 'Sign in'}
+              </button>
 
-            {/* Divider */}
-            <div className="flex items-center gap-2 my-2">
-              <div className="flex-1 border-t border-gray-600"></div>
-              <span className="text-gray-400 text-xs">Or</span>
-              <div className="flex-1 border-t border-gray-600"></div>
-            </div>
+              <div className="flex items-center gap-2 my-1">
+                <div className="flex-1 border-t border-line-strong"></div>
+                <span className="font-mono text-[10px] uppercase tracking-[0.1em] text-ink-500">or</span>
+                <div className="flex-1 border-t border-line-strong"></div>
+              </div>
 
-            {/* Google Sign-In Button */}
-            <div id="google-signin-button" className="w-full"></div>
-          </form>
-        )}
+              <div id="google-signin-button" className="w-full"></div>
+            </form>
+          )}
 
-        {/* Register Tab */}
-        {activeTab === 'register' && (
-          <form onSubmit={handleRegister} className="space-y-3">
-            <div>
-              <label className="block text-gray-300 text-xs mb-1 font-medium">Full Name</label>
-              <input
-                type="text"
-                placeholder="John Doe"
-                value={regName}
-                onChange={(e) => setRegName(e.target.value)}
-                className="w-full px-3 py-2 bg-gray-700/50 border border-gray-600 rounded-lg text-white placeholder-gray-500 focus:border-cyan-500 focus:ring-2 focus:ring-cyan-500/30 outline-none transition-all hover:border-gray-500 text-sm"
-              />
-            </div>
+          {activeTab === 'register' && (
+            <form onSubmit={handleRegister} className="space-y-3">
+              <div>
+                <label htmlFor="reg-name" className="label-mono block mb-1">Name</label>
+                <input
+                  id="reg-name"
+                  type="text"
+                  placeholder="John Doe"
+                  value={regName}
+                  onChange={(e) => setRegName(e.target.value)}
+                  className="field text-[13px]"
+                />
+              </div>
 
-            <div>
-              <label className="block text-gray-300 text-xs mb-1 font-medium">Email</label>
-              <input
-                type="email"
-                placeholder="you@example.com"
-                value={regEmail}
-                onChange={(e) => setRegEmail(e.target.value)}
-                className="w-full px-3 py-2 bg-gray-700/50 border border-gray-600 rounded-lg text-white placeholder-gray-500 focus:border-cyan-500 focus:ring-2 focus:ring-cyan-500/30 outline-none transition-all hover:border-gray-500 text-sm"
-              />
-            </div>
+              <div>
+                <label htmlFor="reg-email" className="label-mono block mb-1">Email</label>
+                <input
+                  id="reg-email"
+                  type="email"
+                  placeholder="you@example.com"
+                  value={regEmail}
+                  onChange={(e) => setRegEmail(e.target.value)}
+                  className="field text-[13px]"
+                />
+              </div>
 
-            <div>
-              <label className="block text-gray-300 text-xs mb-1 font-medium">Password</label>
-              <input
-                type="password"
-                placeholder="••••••••"
-                value={regPassword}
-                onChange={(e) => setRegPassword(e.target.value)}
-                className="w-full px-3 py-2 bg-gray-700/50 border border-gray-600 rounded-lg text-white placeholder-gray-500 focus:border-cyan-500 focus:ring-2 focus:ring-cyan-500/30 outline-none transition-all hover:border-gray-500 text-sm"
-              />
-            </div>
+              <div>
+                <label htmlFor="reg-password" className="label-mono block mb-1">Password</label>
+                <input
+                  id="reg-password"
+                  type="password"
+                  placeholder="••••••••"
+                  value={regPassword}
+                  onChange={(e) => setRegPassword(e.target.value)}
+                  className="field text-[13px]"
+                />
+              </div>
 
-            <button
-              type="submit"
-              disabled={loading}
-              className="w-full bg-gradient-to-r from-cyan-500 to-blue-500 text-white font-semibold py-2 rounded-lg hover:shadow-lg hover:shadow-cyan-500/40 transition-all disabled:opacity-50 disabled:cursor-not-allowed text-sm"
-            >
-              {loading ? 'Creating account...' : 'Register'}
-            </button>
+              <button
+                type="submit"
+                disabled={loading}
+                className="btn-accent w-full py-2 font-mono text-[11px] uppercase tracking-[0.12em]"
+              >
+                {loading ? 'Creating account…' : 'Create account'}
+              </button>
 
-            {/* Divider */}
-            <div className="flex items-center gap-2 my-2">
-              <div className="flex-1 border-t border-gray-600"></div>
-              <span className="text-gray-400 text-xs">Or</span>
-              <div className="flex-1 border-t border-gray-600"></div>
-            </div>
+              <p className="font-mono text-[10px] uppercase tracking-[0.08em] text-ink-500 leading-relaxed">
+                we email a six-digit code; the account works once it is entered
+              </p>
 
-            {/* Google Sign-In Button */}
-            <div id="google-signin-button" className="w-full"></div>
-          </form>
-        )}
+              <div className="flex items-center gap-2 my-1">
+                <div className="flex-1 border-t border-line-strong"></div>
+                <span className="font-mono text-[10px] uppercase tracking-[0.1em] text-ink-500">or</span>
+                <div className="flex-1 border-t border-line-strong"></div>
+              </div>
+
+              <div id="google-signin-button" className="w-full"></div>
+            </form>
+          )}
         </div>
       )}
     </div>

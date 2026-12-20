@@ -2,16 +2,26 @@
 const express = require('express');
 const router = express.Router();
 const authController = require('../controllers/authController');
-const emailController = require('../controllers/emailController');
 const mongoose = require('mongoose');
 const ScanReport = require('../models/ScanReport');
 const { verifyToken } = require('../middleware/auth');
+const {
+  loginLimiter,
+  registerLimiter,
+  verifyEmailLimiter,
+  resendOtpLimiter,
+} = require('../middleware/rateLimits');
 
-router.post('/register', authController.register);
-router.post('/login', authController.login);
+// The two endpoints that accept a password are rate limited per IP on top of
+// the global limiter in index.js.
+router.post('/register', registerLimiter, authController.register);
+router.post('/login', loginLimiter, authController.login);
+
+// Email verification: both accept a guessable secret, so both sit behind the
+// same strict limiter as login.
+router.post('/verify-email', verifyEmailLimiter, authController.verifyEmail);
+router.post('/resend-otp', resendOtpLimiter, authController.resendOtp);
 router.post('/google', authController.googleAuth);
-router.post('/check-email-breach', verifyToken, emailController.checkEmailBreach);
-router.get('/email-history', verifyToken, emailController.getEmailCheckHistory);
 
 const TYPE_LABELS = {
   file: 'File',
@@ -19,6 +29,40 @@ const TYPE_LABELS = {
   password: 'Password',
   email: 'Email'
 };
+
+/**
+ * How many detections a stored scan actually reported.
+ *
+ * File scans keep the raw VirusTotal report (engine stats), URL scans keep the
+ * malicious/suspicious counts in `details`, email checks keep the number of
+ * breaches, and a breached password counts as one hit. Anything without real
+ * numbers is zero rather than an invented figure.
+ */
+function countThreats(scan) {
+  try {
+    if (scan.type === 'file') {
+      const attrs = scan.result?.data?.attributes;
+      const stats = attrs?.last_analysis_stats || attrs?.stats;
+      if (stats) {
+        return Number(stats.malicious || 0) + Number(stats.suspicious || 0);
+      }
+      return 0;
+    }
+    if (scan.type === 'url') {
+      const details = scan.details || {};
+      return Number(details.maliciousCount || 0) + Number(details.suspiciousCount || 0);
+    }
+    if (scan.type === 'email') {
+      return Number(scan.details?.breachCount || 0);
+    }
+    if (scan.type === 'password') {
+      return Number(scan.result?.breachCount || 0) > 0 ? 1 : 0;
+    }
+  } catch (err) {
+    console.error('Could not read threat count for scan', scan._id, err.message);
+  }
+  return 0;
+}
 
 // Get user statistics
 router.get('/stats', verifyToken, async (req, res) => {
@@ -34,10 +78,12 @@ router.get('/stats', verifyToken, async (req, res) => {
     const fileScan = scans.filter(s => s.type === 'file').length;
     const urlScan = scans.filter(s => s.type === 'url').length;
     const passwordCheck = scans.filter(s => s.type === 'password').length;
-    const emailCheck = scans.filter(s => s.type === 'email').length;
 
     const threatsDetected = scans.filter(s => s.verdict === 'malicious' || s.verdict === 'suspicious').length;
-    const cleanScans = scans.filter(s => s.verdict === 'safe' || s.verdict === 'unknown').length;
+    // `unknown` means the scanners could not be reached, so nothing was checked.
+    // It is not clean and it is not a threat: it gets its own count.
+    const cleanScans = scans.filter(s => s.verdict === 'safe').length;
+    const unknownScans = scans.filter(s => s.verdict === 'unknown').length;
 
     const lastScan = scans.length > 0 ? scans[scans.length - 1].createdAt : null;
 
@@ -60,8 +106,8 @@ router.get('/stats', verifyToken, async (req, res) => {
         id: s._id,
         type: TYPE_LABELS[s.type] || 'Scan',
         name: s.target.length > 50 ? s.target.substring(0, 50) + '...' : s.target,
-        status: s.verdict === 'safe' ? 'Clean' : s.verdict === 'unknown' ? 'Safe' : s.verdict === 'malicious' ? 'Malicious' : 'Suspicious',
-        threats: s.verdict === 'malicious' ? 3 : s.verdict === 'suspicious' ? 1 : 0,
+        status: s.verdict === 'safe' ? 'Clean' : s.verdict === 'unknown' ? 'Not checked' : s.verdict === 'malicious' ? 'Malicious' : 'Suspicious',
+        threats: countThreats(s),
         time: timeDisplay
       };
     }).slice(-10).reverse();
@@ -70,9 +116,9 @@ router.get('/stats', verifyToken, async (req, res) => {
       filesScanned: fileScan,
       urlsScanned: urlScan,
       passwordsChecked: passwordCheck,
-      emailsChecked: emailCheck,
       threatsDetected,
       cleanScans,
+      unknownScans,
       totalScans: scans.length,
       lastScan,
       history,

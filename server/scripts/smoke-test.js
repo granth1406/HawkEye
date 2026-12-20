@@ -5,7 +5,7 @@
  * Starts the API against a throwaway database, with the third-party security
  * APIs (VirusTotal, Google Safe Browsing, HaveIBeenPwned, Pwned Passwords)
  * replaced by a local stub, then exercises every route: auth, file/URL/password/
- * email scans, stats, and the whole 2FA lifecycle.
+ * the password check, stats, and the whole 2FA lifecycle.
  *
  * Usage:
  *   node scripts/smoke-test.js            # needs a MongoDB reachable via MONGO_URI
@@ -127,6 +127,13 @@ function startStub() {
         return send(404, {});
       }
 
+      // Brevo transactional email: record what was sent so the test can read the
+      // verification code out of the message body.
+      if (url.pathname.startsWith('/brevo/')) {
+        lastEmail = { headers: req.headers, body: raw };
+        return send(201, { messageId: 'stub-brevo-message-id' });
+      }
+
       // Pwned Passwords range: reports the known test password as breached
       if (url.pathname.startsWith('/pwned/range/')) {
         const full = sha1('password123');
@@ -144,6 +151,27 @@ function startStub() {
   return new Promise((resolve) => server.listen(STUB_PORT, '127.0.0.1', () => resolve(server)));
 }
 
+let lastEmail = null;
+
+const waitForOtp = async (email, timeoutMs = 5000) => {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    if (lastEmail && lastEmail.body) {
+      try {
+        const payload = JSON.parse(lastEmail.body);
+        const to = (payload.to && payload.to[0] && payload.to[0].email) || '';
+        if (to.toLowerCase() === email.toLowerCase()) {
+          const text = `${payload.subject || ''} ${payload.textContent || ''}`;
+          const match = /\b(\d{6})\b/.exec(text);
+          if (match) return match[1];
+        }
+      } catch (e) {}
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  return null;
+};
+
 function startApi(port, extraEnv = {}) {
   const env = {
     ...process.env,
@@ -151,12 +179,14 @@ function startApi(port, extraEnv = {}) {
     MONGO_URI,
     JWT_SECRET,
     ENCRYPTION_KEY,
+    EMAIL_DRIVER: 'brevo',
+    BREVO_API_KEY: 'stub-brevo-key',
+    MAIL_FROM: 'HawkEye <no-reply@example.com>',
+    BREVO_API_BASE: `http://127.0.0.1:${STUB_PORT}/brevo/smtp/email`,
     VT_API_KEY: 'stub-vt-key',
     GOOGLE_API_KEY: 'stub-google-key',
-    HIBP_API_KEY: 'stub-hibp-key',
     VT_API_BASE: `http://127.0.0.1:${STUB_PORT}/vt`,
     SAFE_BROWSING_BASE: `http://127.0.0.1:${STUB_PORT}/safe`,
-    HIBP_API_BASE: `http://127.0.0.1:${STUB_PORT}/hibp`,
     PWNED_PASSWORDS_BASE: `http://127.0.0.1:${STUB_PORT}/pwned`,
     VT_POLL_DELAY_MS: '5',
     VT_POLL_RETRIES: '3',
@@ -199,9 +229,76 @@ async function main() {
   // ---- auth
   let r = await req('POST', '/api/auth/register', { body: { name: 'Smoke Test', email, password } });
   check('POST /api/auth/register creates a user', r.status === 200 && !!r.body?.id, `${r.status} ${r.text}`);
+  const registered = r;
 
   r = await req('POST', '/api/auth/register', { body: { name: 'Smoke Test', email, password } });
-  check('duplicate register is rejected', r.status === 400, `${r.status}`);
+  check('duplicate register is rejected with 409', r.status === 409 && r.body?.code === 'EMAIL_TAKEN', `${r.status} ${r.text}`);
+
+  r = await req('POST', '/api/auth/register', {
+    body: { name: 'Smoke Test', email: email.toUpperCase(), password: 'another-password-1' },
+  });
+  check('the same email in different case is also rejected', r.status === 409, `${r.status}`);
+
+  r = await req('POST', '/api/auth/register', { body: { name: 'Weak', email: `weak_${Date.now()}@example.com`, password: 'short' } });
+  check('a password under 8 characters is rejected', r.status === 400 && r.body?.code === 'WEAK_PASSWORD', `${r.status} ${r.text}`);
+
+  // ---- email verification
+  check(
+    'register says verification is pending',
+    registered.body?.verificationPending === true && registered.body?.emailSent === true,
+    JSON.stringify(registered.body)
+  );
+
+  const otpCode = await waitForOtp(email);
+  check(
+    'the Brevo request carries the api-key header and the expected body',
+    Boolean(lastEmail) &&
+      lastEmail.headers['api-key'] === 'stub-brevo-key' &&
+      (() => {
+        try {
+          const payload = JSON.parse(lastEmail.body);
+          return (
+            payload.sender &&
+            payload.sender.email === 'no-reply@example.com' &&
+            payload.to[0].email === email &&
+            typeof payload.subject === 'string' &&
+            payload.htmlContent.includes('<') &&
+            typeof payload.textContent === 'string'
+          );
+        } catch (e) {
+          return false;
+        }
+      })(),
+    lastEmail ? Object.keys(JSON.parse(lastEmail.body)).join(',') : 'no email sent'
+  );
+  check('a six-digit code was emailed through the Brevo client', Boolean(otpCode) && /^\d{6}$/.test(otpCode), `${otpCode ? 'code received' : 'no code'}`);
+
+  r = await req('POST', '/api/auth/login', { body: { email, password } });
+  check('login is refused before the email is verified', r.status === 403 && r.body?.code === 'EMAIL_NOT_VERIFIED', `${r.status} ${r.text}`);
+
+  r = await req('POST', '/api/auth/login', { body: { email, password: 'wrong-password' } });
+  check(
+    'an unverified account answers the same way for a wrong password',
+    r.status === 403 && r.body?.code === 'EMAIL_NOT_VERIFIED',
+    `${r.status}`
+  );
+
+  r = await req('POST', '/api/auth/resend-otp', { body: { email } });
+  check('resend inside the 60 s window is refused', r.status === 429 && r.body?.code === 'OTP_COOLDOWN', `${r.status} ${r.text}`);
+
+  const wrongCode = otpCode === '000000' ? '111111' : '000000';
+  r = await req('POST', '/api/auth/verify-email', { body: { email, code: wrongCode } });
+  check(
+    'a wrong code counts down the attempts',
+    r.status === 400 && r.body?.code === 'OTP_INVALID' && r.body?.attemptsRemaining === 4,
+    `${r.status} ${r.text}`
+  );
+
+  r = await req('POST', '/api/auth/verify-email', { body: { email, code: otpCode } });
+  check('the emailed code verifies the account', r.status === 200 && r.body?.verified === true && !!r.body?.token, `${r.status} ${r.text}`);
+
+  r = await req('POST', '/api/auth/verify-email', { body: { email, code: otpCode } });
+  check('the same code cannot be reused', r.body?.alreadyVerified === true || r.status === 400, `${r.status} ${r.text}`);
 
   r = await req('POST', '/api/auth/login', { body: { email, password: 'wrong-password' } });
   check('login with wrong password is rejected', r.status === 400, `${r.status}`);
@@ -237,9 +334,6 @@ async function main() {
     `${r.status} ${r.text}`
   );
 
-  r = await req('GET', '/api/password/breach-details', { token });
-  check('GET /api/password/breach-details responds', r.status === 200, `${r.status}`);
-
   // ---- url scanner
   r = await req('POST', '/api/url/scan', { token, body: { url: 'https://example.com' } });
   check(
@@ -266,41 +360,46 @@ async function main() {
   form.append('file', new Blob([Buffer.from('EICAR-ish smoke test payload')]), 'sample.txt');
   r = await req('POST', '/api/scan/file', { token, form });
   check(
-    'POST /api/scan/file scans an upload',
-    r.status === 200 && r.body?.verdict === 'malicious' && !!r.body?.hash,
+    'POST /api/scan/file accepts the upload',
+    (r.status === 200 || r.status === 202) && !!r.body?.hash,
     `${r.status} ${r.text}`
+  );
+
+  // A file VirusTotal has not seen is answered with a scan id to poll, so the
+  // client can show the analysis instead of holding the request open.
+  let scan = r;
+  for (let i = 0; i < 6 && scan.status === 202; i += 1) {
+    scan = await req('GET', `/api/scan/file/${r.body.id}`, { token });
+  }
+  check(
+    'the file scan reaches a verdict',
+    scan.status === 200 && scan.body?.verdict === 'malicious' && scan.body?.status === 'complete',
+    `${scan.status} ${scan.text}`
+  );
+
+  // The same bytes again is answered from the stored report, without a
+  // VirusTotal call - that is what makes a repeat scan instant.
+  const again = new FormData();
+  again.append('file', new Blob([Buffer.from('EICAR-ish smoke test payload')]), 'sample.txt');
+  const repeat = await req('POST', '/api/scan/file', { token, form: again });
+  check(
+    'a repeat scan of the same file is instant',
+    repeat.status === 200 && repeat.body?.cached === true,
+    `${repeat.status} ${repeat.text}`
   );
 
   r = await req('POST', '/api/scan/file', { form });
   check('file scan requires auth', r.status === 401, `${r.status}`);
-
-  // ---- email breach check
-  r = await req('POST', '/api/auth/check-email-breach', { token, body: { email: 'pwned@example.com' } });
-  check(
-    'POST /api/auth/check-email-breach reports breaches',
-    r.status === 200 && r.body?.breached === true && r.body?.breachCount === 2,
-    `${r.status} ${r.text}`
-  );
-
-  r = await req('POST', '/api/auth/check-email-breach', { token, body: { email: 'bad@@example.com' } });
-  check('invalid email is rejected', r.status === 400, `${r.status}`);
-
-  r = await req('GET', '/api/auth/email-history', { token });
-  check(
-    'email check is stored with its breach count',
-    r.status === 200 && r.body?.history?.[0]?.breachCount === 2,
-    `${r.status} ${r.text}`
-  );
 
   // ---- stats now reflect every scan type
   r = await req('GET', '/api/auth/stats', { token });
   const stats = r.body || {};
   check(
     'stats counts each scan type',
-    stats.filesScanned === 1 && stats.urlsScanned === 2 && stats.passwordsChecked === 3 && stats.emailsChecked === 1,
-    JSON.stringify({ f: stats.filesScanned, u: stats.urlsScanned, p: stats.passwordsChecked, e: stats.emailsChecked })
+    stats.filesScanned === 1 && stats.urlsScanned === 2 && stats.passwordsChecked === 3,
+    JSON.stringify({ f: stats.filesScanned, u: stats.urlsScanned, p: stats.passwordsChecked })
   );
-  check('stats history includes the email check', (stats.history || []).some((h) => h.type === 'Email'), JSON.stringify(stats.history?.map((h) => h.type)));
+  check('stats history includes the password check', (stats.history || []).some((h) => h.type === 'Password'), JSON.stringify(stats.history?.map((h) => h.type)));
 
   // ---- 2FA lifecycle
   r = await req('POST', '/api/2fa/initiate', { token });
@@ -353,13 +452,30 @@ async function main() {
   check('regenerating backup codes needs the account password', r.status === 401, `${r.status}`);
 
   r = await req('POST', '/api/2fa/regenerate-codes', { token: twoFaToken, body: { password } });
+  check(
+    'regenerating backup codes needs a current code, not just the password',
+    r.status === 400 && r.body?.code === 'TWO_FACTOR_CODE_REQUIRED',
+    `${r.status} ${r.text}`
+  );
+
+  r = await req('POST', '/api/2fa/regenerate-codes', { token: twoFaToken, body: { password, token: totp() } });
   check('backup codes can be regenerated', r.status === 200 && (r.body?.backupCodes || []).length === 10, `${r.status} ${r.text}`);
 
   r = await req('POST', '/api/2fa/disable', { token: twoFaToken, body: { password: 'wrong' } });
   check('disabling 2FA needs the account password', r.status === 401, `${r.status}`);
 
   r = await req('POST', '/api/2fa/disable', { token: twoFaToken, body: { password } });
-  check('2FA can be disabled', r.status === 200, `${r.status} ${r.text}`);
+  check(
+    'disabling 2FA without a code is refused',
+    r.status === 400 && r.body?.code === 'TWO_FACTOR_CODE_REQUIRED',
+    `${r.status} ${r.text}`
+  );
+
+  r = await req('POST', '/api/2fa/disable', { token: twoFaToken, body: { password, token: '000000' } });
+  check('disabling 2FA with a wrong code is refused', r.status === 400, `${r.status} ${r.text}`);
+
+  r = await req('POST', '/api/2fa/disable', { token: twoFaToken, body: { password, token: totp() } });
+  check('2FA can be disabled with password and code', r.status === 200, `${r.status} ${r.text}`);
 
   r = await req('GET', '/api/2fa/status', { token });
   check('2FA status is disabled afterwards', r.body?.twoFactorEnabled === false, `${r.status} ${r.text}`);
@@ -371,7 +487,7 @@ async function main() {
   // ---- graceful behaviour with no third-party keys
   api.kill();
   await new Promise((r) => setTimeout(r, 500));
-  const api2 = startApi(NOKEY_PORT, { VT_API_KEY: '', GOOGLE_API_KEY: '', HIBP_API_KEY: '' });
+  const api2 = startApi(NOKEY_PORT, { VT_API_KEY: '', GOOGLE_API_KEY: '' });
   const ok2 = await waitForHealth(NOKEY_PORT);
   check('server starts without any third-party API keys', ok2);
 
@@ -389,21 +505,28 @@ async function main() {
   const form2 = new FormData();
   form2.append('file', new Blob([Buffer.from('no key')]), 'nokey.txt');
   const fileNoKey = await post2('/api/scan/file', { method: 'POST', headers: { Authorization: `Bearer ${token2}` }, body: form2 });
-  check('file scan explains a missing VT key instead of crashing', fileNoKey.status === 503 && /VT_API_KEY/.test(fileNoKey.body?.details || ''), JSON.stringify(fileNoKey));
+  // With no key the local analysis still answers, and says which engine is missing.
+  check(
+    'file scan answers from the local analysis when VT is not configured',
+    fileNoKey.status === 200 &&
+      fileNoKey.body?.virusTotal === 'not-configured' &&
+      (fileNoKey.body?.warnings || []).some((w) => /VT_API_KEY/.test(w)) &&
+      typeof fileNoKey.body?.heuristics?.score === 'number',
+    JSON.stringify(fileNoKey.body)
+  );
 
   const urlNoKey = await post2('/api/url/scan', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token2}` },
     body: JSON.stringify({ url: 'https://example.com' }),
   });
-  check('URL scan explains missing keys', urlNoKey.status === 503, JSON.stringify(urlNoKey));
-
-  const emailNoKey = await post2('/api/auth/check-email-breach', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token2}` },
-    body: JSON.stringify({ email: 'someone@example.com' }),
-  });
-  check('email breach check explains a missing HIBP key', emailNoKey.status === 503, JSON.stringify(emailNoKey));
+  check(
+    'URL scan answers from the local analysis and names the missing engines',
+    urlNoKey.status === 200 &&
+      (urlNoKey.body?.warnings || []).some((w) => /GOOGLE_API_KEY|VT_API_KEY/.test(w)) &&
+      typeof urlNoKey.body?.heuristics?.score === 'number',
+    JSON.stringify(urlNoKey.body)
+  );
 
   api2.kill();
 

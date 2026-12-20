@@ -1,6 +1,6 @@
 const express = require("express");
 const { verifyToken } = require("../middleware/auth.js");
-const { checkPassword, checkMultiplePasswords, getBreachDetails } = require("../controllers/passwordController.js");
+const { checkPassword, checkMultiplePasswords } = require("../controllers/passwordController.js");
 
 const router = express.Router();
 
@@ -11,6 +11,5 @@ router.post("/check", verifyToken, checkPassword);
 router.post("/check-multiple", verifyToken, checkMultiplePasswords);
 
 // Get breach details (HaveIBeenPwned database info)
-router.get("/breach-details", verifyToken, getBreachDetails);
 
 module.exports = router;
