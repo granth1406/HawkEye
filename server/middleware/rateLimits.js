@@ -42,6 +42,26 @@ const twoFactorLimiter = build('Too many two-factor code attempts from this addr
 // Code checking and code requesting are guessing surfaces of their own.
 const verifyEmailLimiter = build('Too many verification code attempts from this address.');
 const resendOtpLimiter = build('Too many code requests from this address.');
+// Settings writes (a key saved or cleared, a password changed) carry a session
+// already, so this is only here to stop a loop. It is deliberately looser than
+// the limiters above: five keys with a few edits each is normal use, and locking
+// someone out of their own settings page for tidying up would be a bug.
+const settingsLimiter = rateLimit({
+  windowMs: WINDOW_MS,
+  max: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  handler: (req, res) => {
+    const header = Number(res.getHeader('Retry-After'));
+    const retryAfterSeconds = Number.isFinite(header) && header > 0 ? header : Math.ceil(WINDOW_MS / 1000);
+    const minutes = Math.max(1, Math.ceil(retryAfterSeconds / 60));
+    res.status(429).json({
+      error: `Too many settings changes in a row. Try again in ${minutes} minute${minutes === 1 ? '' : 's'}.`,
+      code: 'RATE_LIMITED',
+      retryAfterSeconds,
+    });
+  },
+});
 
 module.exports = {
   loginLimiter,
@@ -49,6 +69,7 @@ module.exports = {
   twoFactorLimiter,
   verifyEmailLimiter,
   resendOtpLimiter,
+  settingsLimiter,
   WINDOW_MS,
   MAX_ATTEMPTS,
 };

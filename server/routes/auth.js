@@ -5,11 +5,14 @@ const authController = require('../controllers/authController');
 const mongoose = require('mongoose');
 const ScanReport = require('../models/ScanReport');
 const { verifyToken } = require('../middleware/auth');
+const { summarise } = require('../utils/scanSummary');
+const { todayQuota, startOfUtcDay } = require('../utils/quota');
 const {
   loginLimiter,
   registerLimiter,
   verifyEmailLimiter,
   resendOtpLimiter,
+  settingsLimiter,
 } = require('../middleware/rateLimits');
 
 // The two endpoints that accept a password are rate limited per IP on top of
@@ -23,45 +26,42 @@ router.post('/verify-email', verifyEmailLimiter, authController.verifyEmail);
 router.post('/resend-otp', resendOtpLimiter, authController.resendOtp);
 router.post('/google', authController.googleAuth);
 
-const TYPE_LABELS = {
-  file: 'File',
-  url: 'URL',
-  password: 'Password',
-  email: 'Email'
-};
+// Clearing the httpOnly cookie is the only real sign-out now.
+router.post('/logout', authController.logout);
 
-/**
- * How many detections a stored scan actually reported.
- *
- * File scans keep the raw VirusTotal report (engine stats), URL scans keep the
- * malicious/suspicious counts in `details`, email checks keep the number of
- * breaches, and a breached password counts as one hit. Anything without real
- * numbers is zero rather than an invented figure.
- */
-function countThreats(scan) {
-  try {
-    if (scan.type === 'file') {
-      const attrs = scan.result?.data?.attributes;
-      const stats = attrs?.last_analysis_stats || attrs?.stats;
-      if (stats) {
-        return Number(stats.malicious || 0) + Number(stats.suspicious || 0);
-      }
-      return 0;
-    }
-    if (scan.type === 'url') {
-      const details = scan.details || {};
-      return Number(details.maliciousCount || 0) + Number(details.suspiciousCount || 0);
-    }
-    if (scan.type === 'email') {
-      return Number(scan.details?.breachCount || 0);
-    }
-    if (scan.type === 'password') {
-      return Number(scan.result?.breachCount || 0) > 0 ? 1 : 0;
-    }
-  } catch (err) {
-    console.error('Could not read threat count for scan', scan._id, err.message);
-  }
-  return 0;
+// Changing the password checks the current one, so it is a guessing surface and
+// sits behind the same strict limiter as sign-in.
+router.post('/change-password', verifyToken, settingsLimiter, authController.changePassword);
+
+/** The row shape both the overview and the history table read. */
+function historyRow(scan) {
+  const row = summarise(scan);
+  const scanDate = new Date(scan.createdAt);
+  const diffMs = Date.now() - scanDate.getTime();
+  const diffMins = Math.floor(diffMs / 60000);
+  const diffHours = Math.floor(diffMs / 3600000);
+  const diffDays = Math.floor(diffMs / 86400000);
+
+  let timeDisplay;
+  if (diffMins < 1) timeDisplay = 'Just now';
+  else if (diffMins < 60) timeDisplay = `${diffMins}m ago`;
+  else if (diffHours < 24) timeDisplay = `${diffHours}h ago`;
+  else if (diffDays < 7) timeDisplay = `${diffDays}d ago`;
+  else timeDisplay = scanDate.toLocaleDateString();
+
+  return {
+    ...row,
+    name: scan.target.length > 50 ? scan.target.substring(0, 50) + '...' : scan.target,
+    status:
+      scan.verdict === 'safe'
+        ? 'Clean'
+        : scan.verdict === 'unknown'
+        ? 'Not checked'
+        : scan.verdict === 'malicious'
+        ? 'Malicious'
+        : 'Suspicious',
+    time: timeDisplay,
+  };
 }
 
 // Get user statistics
@@ -72,57 +72,52 @@ router.get('/stats', verifyToken, async (req, res) => {
     }
     const userId = new mongoose.Types.ObjectId(req.userId);
 
-    // Oldest first so the history slice and "last scan" are deterministic
-    const scans = await ScanReport.find({ userId }).sort({ createdAt: 1 });
+    // Every number on the dashboard is counted by the database. This used to
+    // load every report the account had ever made and filter the array in
+    // memory, which grows without bound and reads the whole history to show
+    // nine numbers.
+    const [totals] = await ScanReport.aggregate([
+      { $match: { userId } },
+      {
+        $group: {
+          _id: null,
+          total: { $sum: 1 },
+          files: { $sum: { $cond: [{ $eq: ['$type', 'file'] }, 1, 0] } },
+          urls: { $sum: { $cond: [{ $eq: ['$type', 'url'] }, 1, 0] } },
+          passwords: { $sum: { $cond: [{ $eq: ['$type', 'password'] }, 1, 0] } },
+          threats: { $sum: { $cond: [{ $in: ['$verdict', ['malicious', 'suspicious']] }, 1, 0] } },
+          clean: { $sum: { $cond: [{ $eq: ['$verdict', 'safe'] }, 1, 0] } },
+          unknown: { $sum: { $cond: [{ $eq: ['$verdict', 'unknown'] }, 1, 0] } },
+          lastScan: { $max: '$createdAt' },
+        },
+      },
+    ]);
 
-    const fileScan = scans.filter(s => s.type === 'file').length;
-    const urlScan = scans.filter(s => s.type === 'url').length;
-    const passwordCheck = scans.filter(s => s.type === 'password').length;
+    // The recent list is the only part that needs whole documents, and it is
+    // bounded: ten of them, newest first.
+    const recent = await ScanReport.find({ userId })
+      .sort({ createdAt: -1 })
+      .limit(10)
+      .select('type target verdict result details hash durationMs createdAt')
+      .lean();
 
-    const threatsDetected = scans.filter(s => s.verdict === 'malicious' || s.verdict === 'suspicious').length;
-    // `unknown` means the scanners could not be reached, so nothing was checked.
-    // It is not clean and it is not a threat: it gets its own count.
-    const cleanScans = scans.filter(s => s.verdict === 'safe').length;
-    const unknownScans = scans.filter(s => s.verdict === 'unknown').length;
-
-    const lastScan = scans.length > 0 ? scans[scans.length - 1].createdAt : null;
-
-    const history = scans.map(s => {
-      const scanDate = new Date(s.createdAt);
-      const now = new Date();
-      const diffMs = now - scanDate;
-      const diffMins = Math.floor(diffMs / 60000);
-      const diffHours = Math.floor(diffMs / 3600000);
-      const diffDays = Math.floor(diffMs / 86400000);
-
-      let timeDisplay;
-      if (diffMins < 1) timeDisplay = 'Just now';
-      else if (diffMins < 60) timeDisplay = `${diffMins}m ago`;
-      else if (diffHours < 24) timeDisplay = `${diffHours}h ago`;
-      else if (diffDays < 7) timeDisplay = `${diffDays}d ago`;
-      else timeDisplay = scanDate.toLocaleDateString();
-
-      return {
-        id: s._id,
-        type: TYPE_LABELS[s.type] || 'Scan',
-        name: s.target.length > 50 ? s.target.substring(0, 50) + '...' : s.target,
-        status: s.verdict === 'safe' ? 'Clean' : s.verdict === 'unknown' ? 'Not checked' : s.verdict === 'malicious' ? 'Malicious' : 'Suspicious',
-        threats: countThreats(s),
-        time: timeDisplay
-      };
-    }).slice(-10).reverse();
+    const history = recent.map(historyRow);
 
     res.json({
-      filesScanned: fileScan,
-      urlsScanned: urlScan,
-      passwordsChecked: passwordCheck,
-      threatsDetected,
-      cleanScans,
-      unknownScans,
-      totalScans: scans.length,
-      lastScan,
+      filesScanned: totals?.files || 0,
+      urlsScanned: totals?.urls || 0,
+      passwordsChecked: totals?.passwords || 0,
+      threatsDetected: totals?.threats || 0,
+      cleanScans: totals?.clean || 0,
+      unknownScans: totals?.unknown || 0,
+      totalScans: totals?.total || 0,
+      lastScan: totals?.lastScan || null,
+      // Today, on the same UTC boundary the allowance resets on, so the two
+      // tiles beside each other cannot disagree about which day it is.
+      scansToday: await ScanReport.countDocuments({ userId, createdAt: { $gte: startOfUtcDay() } }),
+      quota: await todayQuota(userId),
       history,
-      chartData: generateChartData(scans)
+      chartData: await weeklyChart(userId, req.query.tz),
     });
   } catch (err) {
     console.error('Stats error:', err);
@@ -130,36 +125,60 @@ router.get('/stats', verifyToken, async (req, res) => {
   }
 });
 
-// Generate weekly chart data (last 7 days, oldest first)
-function generateChartData(scans) {
-  const days = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+/**
+ * Seven calendar days of activity, oldest first, counted in the database.
+ *
+ * The buckets are calendar days in the *reader's* timezone, not the server's:
+ * a scan at 02:00 in Kolkata is a Monday scan, and bucketing it by UTC would
+ * put it under Sunday. The client sends its own zone; anything unrecognised
+ * falls back to UTC rather than failing the request.
+ */
+function chartTimezone(candidate) {
+  if (typeof candidate !== 'string' || !candidate) return 'UTC';
+  if (!/^[A-Za-z0-9_+\-/]{1,64}$/.test(candidate)) return 'UTC';
+  try {
+    new Intl.DateTimeFormat('en-CA', { timeZone: candidate });
+    return candidate;
+  } catch (e) {
+    return 'UTC';
+  }
+}
 
-  const chartData = days.map(day => ({
-    day,
-    files: 0,
-    urls: 0,
-    passwords: 0,
-    emails: 0
-  }));
+const dayIn = (date, timeZone) =>
+  new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(date);
 
-  const weekAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
+async function weeklyChart(userId, timeZone = 'UTC') {
+  const tz = chartTimezone(timeZone);
+  const bucket = { file: 'files', url: 'urls', password: 'passwords', email: 'emails' };
 
-  scans.forEach(scan => {
-    const scanDate = new Date(scan.createdAt);
-    if (scanDate.getTime() < weekAgo) return;
+  // Today in the reader's zone, then the six days before it.
+  const today = dayIn(new Date(), tz);
+  const days = [];
+  for (let i = 6; i >= 0; i -= 1) {
+    const d = new Date(`${today}T12:00:00.000Z`);
+    d.setUTCDate(d.getUTCDate() - i);
+    days.push(d.toISOString().slice(0, 10));
+  }
 
-    const dayOfWeek = scanDate.getDay();
-    // Convert JS getDay (0=Sunday) to our array index (0=Monday)
-    const dayIndex = dayOfWeek === 0 ? 6 : dayOfWeek - 1;
+  const chartData = days.map((date) => ({ date, files: 0, urls: 0, passwords: 0, emails: 0 }));
+  const index = new Map(days.map((date, i) => [date, i]));
 
-    if (dayIndex >= 0 && dayIndex < 7) {
-      if (scan.type === 'file') chartData[dayIndex].files += 1;
-      else if (scan.type === 'url') chartData[dayIndex].urls += 1;
-      else if (scan.type === 'password') chartData[dayIndex].passwords += 1;
-      else if (scan.type === 'email') chartData[dayIndex].emails += 1;
-    }
-  });
+  const rows = await ScanReport.aggregate([
+    { $match: { userId, createdAt: { $gte: new Date(Date.now() - 8 * 24 * 60 * 60 * 1000) } } },
+    {
+      $group: {
+        _id: { day: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt', timezone: tz } }, type: '$type' },
+        count: { $sum: 1 },
+      },
+    },
+  ]);
 
+  for (const row of rows) {
+    const at = index.get(row._id.day);
+    const key = bucket[row._id.type];
+    if (at === undefined || !key) continue;
+    chartData[at][key] += row.count;
+  }
   return chartData;
 }
 

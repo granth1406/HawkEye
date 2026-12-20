@@ -7,6 +7,7 @@ const normalizeEmail = require('../utils/normalizeEmail');
 const { validatePassword } = require('../utils/passwordPolicy');
 const { sendVerificationCode } = require('../utils/mailer');
 const otp = require('../utils/otp');
+const { setSessionCookie, clearSessionCookie } = require('../utils/cookies');
 
 const client = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 
@@ -21,6 +22,16 @@ const signToken = (user) =>
   jwt.sign({ id: user._id, email: user.email }, process.env.JWT_SECRET, { expiresIn: '7d' });
 
 const publicUser = (user) => ({ id: user._id, name: user.name, email: user.email });
+
+/**
+ * Hand out a session: the JWT goes into an httpOnly cookie and never into the
+ * response body, so no script on the page can read it, keep it or forward it.
+ * The body carries the user only.
+ */
+const startSession = (res, user, extra = {}) => {
+  setSessionCookie(res, signToken(user));
+  return res.json({ ...extra, user: publicUser(user) });
+};
 
 /**
  * Create a code, store its hash, and try to send it.
@@ -141,7 +152,7 @@ exports.login = async (req, res) => {
       });
     }
 
-    res.json({ token: signToken(user), user: publicUser(user) });
+    return startSession(res, user);
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'Login failed' });
@@ -169,8 +180,18 @@ exports.verifyEmail = async (req, res) => {
       return res.status(400).json({ error: 'That code is not valid. Request a new one.', code: 'OTP_INVALID' });
     }
 
+    // Already verified. This branch used to mint a session token here, which
+    // turned the endpoint into a way to sign in as anyone whose address you
+    // knew, with no code and no second factor. It now answers with a fact and
+    // nothing else: to get a session, sign in through /login, which enforces
+    // the password and the 2FA challenge.
     if (user.emailVerified) {
-      return res.json({ verified: true, alreadyVerified: true, message: 'This email is already verified.', token: signToken(user), user: publicUser(user) });
+      return res.status(409).json({
+        verified: true,
+        alreadyVerified: true,
+        code: 'EMAIL_ALREADY_VERIFIED',
+        message: 'This email is already verified. Sign in instead.',
+      });
     }
 
     if (!user.otpHash) {
@@ -223,10 +244,12 @@ exports.verifyEmail = async (req, res) => {
     clearVerificationCode(user);
     await user.save();
 
+    // A first-time verification is the one place this endpoint may start a
+    // session: the code was correct, so it is the account owner.
+    setSessionCookie(res, signToken(user));
     res.json({
       verified: true,
       message: 'Email verified. You are signed in.',
-      token: signToken(user),
       user: publicUser(user),
     });
   } catch (err) {
@@ -329,9 +352,65 @@ exports.googleAuth = async (req, res) => {
       });
     }
 
-    res.json({ token: signToken(user), user: publicUser(user) });
+    return startSession(res, user);
   } catch (err) {
     console.error('Google auth error:', err);
     res.status(401).json({ error: 'Google authentication failed' });
+  }
+};
+
+/**
+ * POST /api/auth/logout
+ * Clears the session cookie. Without this the only way out was deleting a
+ * localStorage entry, which does nothing to a cookie the browser holds.
+ */
+exports.logout = (req, res) => {
+  clearSessionCookie(res);
+  res.json({ signedOut: true });
+};
+
+/**
+ * Change the password of the signed-in account.
+ *
+ * The current password is required even though the caller already holds a
+ * session: a borrowed laptop should not be enough to lock the owner out of
+ * their own account.
+ *
+ * Sessions already issued are not revoked here - the JWT is stateless and lives
+ * 7 days - and the page says so rather than implying otherwise.
+ */
+exports.changePassword = async (req, res) => {
+  try {
+    const { currentPassword, newPassword } = req.body || {};
+    const user = await User.findById(req.userId);
+    if (!user) return res.status(404).json({ error: 'Account not found', code: 'ACCOUNT_NOT_FOUND' });
+
+    if (!user.passwordHash) {
+      return res.status(400).json({
+        error: 'This account signs in with Google, so there is no password here to change.',
+        code: 'NO_PASSWORD',
+      });
+    }
+    if (!currentPassword) {
+      return res.status(400).json({ error: 'Enter your current password.', code: 'CURRENT_REQUIRED' });
+    }
+
+    const ok = await bcrypt.compare(String(currentPassword), user.passwordHash);
+    if (!ok) {
+      return res.status(401).json({ error: 'That is not your current password.', code: 'CURRENT_INCORRECT' });
+    }
+
+    const passwordError = validatePassword(newPassword);
+    if (passwordError) return res.status(400).json({ error: passwordError, code: 'WEAK_PASSWORD' });
+    if (String(currentPassword) === String(newPassword)) {
+      return res.status(400).json({ error: 'The new password is the same as the current one.', code: 'PASSWORD_UNCHANGED' });
+    }
+
+    user.passwordHash = await bcrypt.hash(String(newPassword), 10);
+    await user.save();
+    return res.json({ message: 'Password changed.' });
+  } catch (err) {
+    console.error('[AUTH] Could not change the password:', err.message);
+    return res.status(500).json({ error: 'Could not change the password.' });
   }
 };

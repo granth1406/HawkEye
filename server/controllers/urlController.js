@@ -4,6 +4,7 @@ const vt = require("../utils/virusTotal");
 const heuristics = require("../utils/heuristics");
 const rdap = require("../utils/engines/rdap");
 const safeFetch = require("../utils/safeFetch");
+const userKeys = require("../utils/userKeys");
 
 const SAFE_BROWSING_API =
   process.env.SAFE_BROWSING_BASE || "https://safebrowsing.googleapis.com/v4";
@@ -28,7 +29,8 @@ function isValidHttpUrl(urlString) {
 }
 
 async function safeBrowsingCheck(url) {
-  const key = process.env.GOOGLE_API_KEY;
+  // The account's own key when it has one, the server's GOOGLE_API_KEY otherwise.
+  const key = userKeys.currentKey("safeBrowsing");
   if (!key) return { configured: false, threat: false, raw: null };
 
   // Safe Browsing answers 204 No Content when nothing matches.
@@ -92,6 +94,8 @@ async function virusTotalCheck(url) {
 }
 
 const scanUrl = async (req, res) => {
+  // Wall clock from the request to the stored report.
+  const startedAt = Date.now();
   const { url } = req.body || {};
   if (!url || typeof url !== "string") {
     return res.status(400).json({ error: "URL is required" });
@@ -150,7 +154,7 @@ const scanUrl = async (req, res) => {
     const [safeBrowsing, virusTotal, domainInfo] = await Promise.all([
       safeBrowsingCheck(trimmed).catch((err) => {
         console.error("Safe Browsing error:", err.response?.data || err.message);
-        return { configured: Boolean(process.env.GOOGLE_API_KEY), threat: false, raw: null, failed: true };
+        return { configured: userKeys.hasKey("safeBrowsing"), threat: false, raw: null, failed: true };
       }),
       virusTotalCheck(trimmed).catch((err) => {
         console.error("VirusTotal error:", err.message);
@@ -214,7 +218,7 @@ const scanUrl = async (req, res) => {
     });
     const verdict = combined.verdict;
 
-    const doc = await ScanReport.create({
+    const doc = await ScanReport.create({ durationMs: Date.now() - startedAt,
       userId: req.user?.id || req.userId,
       type: "url",
       target: trimmed,
@@ -250,7 +254,7 @@ const scanUrl = async (req, res) => {
       warnings.push('Safe Browsing could not be reached, so the verdict comes from VirusTotal only.');
     }
     if (!virusTotal.configured && !safeBrowsing.configured) {
-      warnings.push('No URL engine is configured on this server, so this verdict is the local analysis alone. Set GOOGLE_API_KEY and VT_API_KEY in server/.env.');
+      warnings.push('No URL engine is configured, so this verdict is the local analysis alone. Add a Safe Browsing and a VirusTotal key in Settings, or set GOOGLE_API_KEY and VT_API_KEY in server/.env.');
     }
     if (chain.blocked) {
       warnings.push(`Hop ${chain.blocked.hop + 1} of the redirect chain was blocked: ${chain.blocked.reason}. The scanner does not follow a link into a private or metadata address.`);

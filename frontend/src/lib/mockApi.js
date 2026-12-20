@@ -576,6 +576,91 @@ const mockNews = () => {
   }
 }
 
+/* Settings, in the preview only. The real server stores a key encrypted and
+   never returns it; here nothing is stored at all, and the state a row reports
+   is the whole of it. */
+const MOCK_KEY_STATE = new Map()
+
+const MOCK_KEY_ROWS = () => [
+  {
+    id: 'virusTotal',
+    label: 'VirusTotal',
+    envVars: ['VT_API_KEY'],
+    usedBy: 'Engine detections on file scans and URL scans.',
+    help: 'https://www.virustotal.com/gui/my-apikey',
+    placeholder: 'VirusTotal API key',
+  },
+  {
+    id: 'safeBrowsing',
+    label: 'Google Safe Browsing',
+    envVars: ['GOOGLE_API_KEY'],
+    usedBy: 'The threat check on URL scans.',
+    help: 'https://console.cloud.google.com/apis/credentials',
+    placeholder: 'Google API key',
+  },
+  {
+    id: 'hibp',
+    label: 'Have I Been Pwned',
+    envVars: ['HIBP_API_KEY'],
+    usedBy:
+      'The breach directory. The password check itself uses the keyless Pwned Passwords range API, so nothing in this build calls out with this key yet.',
+    help: 'https://haveibeenpwned.com/API/Key',
+    placeholder: 'HaveIBeenPwned API key',
+  },
+  {
+    id: 'threatFeeds',
+    label: 'Abuse.ch (URLhaus + MalwareBazaar)',
+    envVars: ['URLHAUS_API_KEY', 'MALWAREBAZAAR_API_KEY'],
+    usedBy: 'Live threat-feed lookups you run from the console. The shared blocklist refresh keeps using the server key.',
+    help: 'https://auth.abuse.ch/',
+    placeholder: 'abuse.ch Auth-Key',
+  },
+  {
+    id: 'abuseIpdb',
+    label: 'AbuseIPDB',
+    envVars: ['ABUSEIPDB_API_KEY'],
+    usedBy: 'IP reputation in the threat-feed lookup.',
+    help: 'https://www.abuseipdb.com/account/api',
+    placeholder: 'AbuseIPDB API key',
+  },
+]
+
+const mockKeyRow = (row) => {
+  const custom = MOCK_KEY_STATE.has(row.id)
+  const source = custom ? 'user' : row.id === 'hibp' ? 'none' : 'server'
+  return {
+    ...row,
+    source,
+    set: source !== 'none',
+    custom,
+    updatedAt: custom ? MOCK_KEY_STATE.get(row.id) : null,
+  }
+}
+
+const mockSettings = () => ({
+  account: {
+    name: 'Granth',
+    email: 'granth@example.com',
+    signIn: 'password',
+    hasPassword: true,
+    emailVerified: true,
+    memberSince: new Date(Date.now() - 1000 * 60 * 60 * 24 * 40).toISOString(),
+    twoFactorEnabled: state.twoFactorEnabled,
+  },
+  keys: MOCK_KEY_ROWS().map(mockKeyRow),
+  quota: {
+    scansUsed: 18,
+    scansLimit: 100,
+    scansRemaining: 82,
+    uploadsUsed: 3,
+    uploadsLimit: 25,
+    uploadBytesUsed: 12 * 1024 * 1024,
+    uploadBytesLimit: 100 * 1024 * 1024,
+    scansPerHour: 40,
+    resetsAt: new Date(new Date().setUTCHours(24, 0, 0, 0)).toISOString(),
+  },
+})
+
 const route = async (fullPath, method, init) => {
   const queryString = fullPath.includes('?') ? fullPath.slice(fullPath.indexOf('?') + 1) : ''
   const path = fullPath.split('?')[0]
@@ -590,6 +675,56 @@ const route = async (fullPath, method, init) => {
   })()
 
   if (path === '/api/auth/stats' && method === 'GET') return statsPayload()
+
+  if (path === '/api/settings' && method === 'GET') {
+    await delay(150)
+    return json(mockSettings())
+  }
+
+  if (path.startsWith('/api/settings/keys/') && (method === 'PUT' || method === 'DELETE')) {
+    await delay(200)
+    const provider = path.slice('/api/settings/keys/'.length)
+    const row = MOCK_KEY_ROWS().find((r) => r.id === provider)
+    if (!row) {
+      return json(
+        {
+          error: `${provider} is not a key you can change here.`,
+          code: 'PROVIDER_NOT_EDITABLE',
+          editable: MOCK_KEY_ROWS().map((r) => r.id),
+        },
+        404
+      )
+    }
+    if (method === 'PUT') {
+      const value = String((body && body.key) || '').trim()
+      if (!value) return json({ error: 'Paste the key you want to save.', code: 'KEY_REQUIRED' }, 400)
+      if (value.length < 8) return json({ error: 'That is too short to be a key.', code: 'KEY_TOO_SHORT' }, 400)
+      if (/\s/.test(value)) return json({ error: 'A key cannot contain spaces or line breaks.', code: 'KEY_HAS_SPACE' }, 400)
+      MOCK_KEY_STATE.set(provider, new Date().toISOString())
+      return json({ key: mockKeyRow(row), message: `${row.label} key saved. It is used from your next scan.` })
+    }
+    MOCK_KEY_STATE.delete(provider)
+    const cleared = mockKeyRow(row)
+    return json({
+      key: cleared,
+      message:
+        cleared.source === 'server'
+          ? `Your ${row.label} key is gone. The server's key is used again.`
+          : `Your ${row.label} key is gone. No key is set for it now.`,
+    })
+  }
+
+  if (path === '/api/auth/change-password' && method === 'POST') {
+    await delay(300)
+    if (!body || !body.currentPassword) return json({ error: 'Enter your current password.', code: 'CURRENT_REQUIRED' }, 400)
+    if (!body.newPassword || String(body.newPassword).length < 8) {
+      return json({ error: 'Password must be at least 8 characters.', code: 'WEAK_PASSWORD' }, 400)
+    }
+    if (body.currentPassword === body.newPassword) {
+      return json({ error: 'The new password is the same as the current one.', code: 'PASSWORD_UNCHANGED' }, 400)
+    }
+    return json({ message: 'Password changed.' })
+  }
 
   if (path === '/api/news' && method === 'GET') {
     await delay(400)

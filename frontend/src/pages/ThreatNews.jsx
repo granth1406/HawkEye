@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react'
 import { Navigate, useNavigate } from 'react-router-dom'
 import AppShell from '../components/AppShell'
-import { API_BASE } from '../lib/api'
+import { API_BASE, clearSession, endSession, getSessionUser, withSession } from '../lib/api'
 
 /* Threat News: live threat entries from the feeds HawkEye already keeps, mixed
    with headlines from a fixed list of security news feeds. One list, newest
@@ -10,13 +10,7 @@ import { API_BASE } from '../lib/api'
 
 const MODE_KEY = 'hawkeye_news_mode'
 
-const readSession = () => {
-  try {
-    return { token: localStorage.getItem('hawkeye_token'), user: localStorage.getItem('hawkeye_user') }
-  } catch (e) {
-    return { token: null, user: null }
-  }
-}
+const readSession = () => ({ user: getSessionUser() })
 
 const readMode = () => {
   try {
@@ -78,7 +72,7 @@ const Field = ({ label, children }) => (
 
 export default function ThreatNews() {
   const initial = readSession()
-  const [token] = useState(initial.token)
+  const [signedIn] = useState(Boolean(initial.user))
   const [user] = useState(initial.user)
   const [mode, setMode] = useState(readMode)
   const [data, setData] = useState(null)
@@ -87,10 +81,9 @@ export default function ThreatNews() {
   const navigate = useNavigate()
 
   const load = useCallback(async () => {
-    const tk = readSession().token
-    if (!tk) return
+    if (!readSession().user) return
     try {
-      const res = await fetch(`${API_BASE}/news`, { headers: { Authorization: `Bearer ${tk}` } })
+      const res = await fetch(`${API_BASE}/news`, withSession())
       const body = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error(body.error || `status ${res.status}`)
       setData(body)
@@ -114,18 +107,18 @@ export default function ThreatNews() {
   }
 
   const handleLogout = () => {
-    localStorage.removeItem('hawkeye_token')
-    localStorage.removeItem('hawkeye_user')
+    endSession()
+    clearSession()
     navigate('/')
   }
 
-  if (!token) return <Navigate to="/login" replace />
+  if (!signedIn) return <Navigate to="/login" replace />
 
   const items = data?.items || []
   const sources = data?.sources || []
 
   return (
-    <AppShell user={user} token={token} crumb="console / threat news" onLogout={handleLogout}>
+    <AppShell user={user} crumb="console / threat news" onLogout={handleLogout}>
       <div className="max-w-4xl">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>

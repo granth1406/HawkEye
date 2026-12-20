@@ -1,15 +1,18 @@
 const feeds = require('../utils/engines/threatFeeds');
-const ScanReport = require('../models/ScanReport');
+const FeedLookup = require('../models/FeedLookup');
 
 /** Which feeds exist and which have a key. Never calls out. */
 exports.getStatus = async (req, res) => {
     const list = await feeds.status();
-    const last = await ScanReport.findOne({ 'details.feedLookup': { $exists: true } }).sort({ createdAt: -1 }).lean().catch(() => null);
+    // This user's own last lookup, and nobody else's. The previous version read
+    // the newest feed lookup in the whole database, which told one account when
+    // another account had last used the FEEDS tab.
+    const last = await FeedLookup.findOne({ userId: req.userId }).sort({ at: -1 }).select('at').lean().catch(() => null);
     res.json({
         feeds: list,
         configured: list.filter((f) => f.configured).length,
         total: list.length,
-        lastLookupAt: last?.details?.feedLookup?.at || null,
+        lastLookupAt: last?.at || null,
     });
 };
 
@@ -75,13 +78,19 @@ exports.lookup = async (req, res) => {
 
     const { kind, value } = classified;
     const result = await feeds.checkAll(kind, value);
-    await ScanReport.create({
+
+    // A feed lookup is recorded here, not as a ScanReport. It used to be written
+    // into scan history as a `url` scan with verdict `unknown`, so every lookup
+    // showed up in the console as a scan the user never ran, marked "Not
+    // checked", and inflated the URL and "not checked" totals.
+    await FeedLookup.create({
         userId: req.userId,
-        type: 'url',
-        target: value,
-        verdict: 'unknown',
-        details: { feedLookup: { at: new Date(), kind, value, hits: result.hits.length, checked: result.checked } },
-    }).catch(() => {});
+        at: new Date(),
+        kind,
+        value,
+        hits: result.hits.length,
+        checked: result.checked,
+    }).catch((err) => console.error('[FEEDS] Could not record the lookup:', err.message));
 
     res.json({ value, kind, ...result });
 };

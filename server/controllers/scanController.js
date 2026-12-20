@@ -212,6 +212,9 @@ function applyEngines(heuristic, engines) {
  *   4xx/5xx  the upload itself failed
  */
 const scanFile = async (req, res) => {
+    // Wall clock from the request to the stored report, so the history table can
+    // show how long a scan actually took instead of guessing.
+    const startedAt = Date.now();
     if (!req.file) return res.status(400).json({ error: 'No file uploaded', code: 'NO_FILE' });
 
     const filePath = req.file.path;
@@ -259,7 +262,7 @@ const scanFile = async (req, res) => {
         // 2. No key at all: the local analysis still answers.
         if (!vt.isConfigured()) {
             const { virusTotal, warning } = vtUnavailable('not_configured');
-            const doc = await ScanReport.create({
+            const doc = await ScanReport.create({ durationMs: Date.now() - startedAt,
                 userId,
                 type: 'file',
                 target: req.file.originalname,
@@ -288,7 +291,7 @@ const scanFile = async (req, res) => {
         } catch (err) {
             if (!(err instanceof vt.VirusTotalError)) throw err;
             const { virusTotal, warning } = vtUnavailable(err.kind);
-            const doc = await ScanReport.create({
+            const doc = await ScanReport.create({ durationMs: Date.now() - startedAt,
                 userId, type: 'file', target: req.file.originalname, hash, result: null,
                 verdict: localVerdict,
                 details: { heuristics: heuristic, virusTotal, engines },
@@ -303,7 +306,7 @@ const scanFile = async (req, res) => {
         if (vtKnown) {
             const vtVerdict = parseVtFileVerdict(vtKnown);
             const combined = heuristics.combineVerdicts({ vtVerdict, vtAvailable: true, heuristic, yara: engines?.yara, clamav: engines?.clamav });
-            const doc = await ScanReport.create({
+            const doc = await ScanReport.create({ durationMs: Date.now() - startedAt,
                 userId, type: 'file', target: req.file.originalname, hash,
                 result: vtKnown, verdict: combined.verdict,
                 details: { heuristics: heuristic, virusTotal: 'clean', vtVerdict, disagreement: combined.disagreement, engines },
@@ -332,7 +335,7 @@ const scanFile = async (req, res) => {
         } catch (err) {
             if (!(err instanceof vt.VirusTotalError)) throw err;
             const { virusTotal, warning } = vtUnavailable(err.kind);
-            const doc = await ScanReport.create({
+            const doc = await ScanReport.create({ durationMs: Date.now() - startedAt,
                 userId, type: 'file', target: req.file.originalname, hash, result: null,
                 verdict: localVerdict,
                 details: { heuristics: heuristic, virusTotal, engines },
@@ -362,7 +365,7 @@ const scanFile = async (req, res) => {
             engines.malwareBazaar?.hit ||
             (engines.archive?.files || []).some((f) => f.verdict === 'malicious');
 
-        const doc = await ScanReport.create({
+        const doc = await ScanReport.create({ durationMs: Date.now() - startedAt,
             userId,
             type: 'file',
             target: req.file.originalname,
@@ -439,6 +442,9 @@ const scanFileStatus = async (req, res) => {
                 virusTotal: vtVerdict,
                 disagreement: combined.disagreement,
             };
+            // The scan began when the report was created, so that is what the
+            // duration is measured from, not this poll.
+            doc.durationMs = Date.now() - new Date(doc.createdAt).getTime();
             doc.markModified('details');
             await doc.save();
             return res.json({

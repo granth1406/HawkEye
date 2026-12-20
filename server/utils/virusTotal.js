@@ -3,6 +3,7 @@ const axios = require('axios');
 const fs = require('fs');
 const FormData = require('form-data');
 const { URLSearchParams } = require('url');
+const userKeys = require('./userKeys');
 
 const API = process.env.VT_API_BASE || 'https://www.virustotal.com/api/v3';
 
@@ -20,8 +21,13 @@ class VirusTotalError extends Error {
     }
 }
 
+/**
+ * The key to use for the request in flight: the signed-in account's own key if
+ * it set one, otherwise the server's VT_API_KEY. Read per call, never captured
+ * at load, because it depends on who is asking.
+ */
 function apiKey() {
-    return process.env.VT_API_KEY;
+    return userKeys.currentKey('virusTotal');
 }
 
 /**

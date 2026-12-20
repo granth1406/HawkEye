@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react'
 import TwoFactorLogin from './TwoFactorLogin'
-import { API_BASE, GOOGLE_CLIENT_ID } from '../lib/api'
+import { API_BASE, GOOGLE_CLIENT_ID, rememberUser, withSession } from '../lib/api'
 
 export default function AuthForm({ onSuccess, onNeedsVerification }) {
   const [loading, setLoading] = useState(false)
@@ -50,19 +50,19 @@ export default function AuthForm({ onSuccess, onNeedsVerification }) {
       setLoading(true);
       const googleToken = response.credential;
 
-      const res = await fetch(`${API_BASE}/auth/google`, {
+      const res = await fetch(`${API_BASE}/auth/google`, withSession({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ googleToken })
-      });
+      }));
 
       const data = await res.json();
 
       if (res.ok) {
-        localStorage.setItem('hawkeye_token', data.token);
-        localStorage.setItem('hawkeye_user', data.user.email);
+        // The session came back as an httpOnly cookie; the page only keeps the name.
+        rememberUser(data.user.email);
         showMessage('Google login successful!', 'success');
-        onSuccess(data.token, data.user.email);
+        onSuccess(null, data.user.email);
       } else {
         showMessage(data.error || 'Google login failed', 'error');
       }
@@ -147,11 +147,10 @@ export default function AuthForm({ onSuccess, onNeedsVerification }) {
           setPendingUserId(data.userId)
           showMessage('Enter your 2FA code to continue', 'info')
         } else {
-          localStorage.setItem('hawkeye_token', data.token)
-          localStorage.setItem('hawkeye_user', data.user.email)
+          rememberUser(data.user.email)
           setLoginEmail('')
           setLoginPassword('')
-          onSuccess(data.token, data.user.email)
+          onSuccess(null, data.user.email)
         }
       } else if (response.status === 403 && data.code === 'EMAIL_NOT_VERIFIED' && onNeedsVerification) {
         // The address is real but unverified: send them to the code screen.
@@ -177,7 +176,7 @@ export default function AuthForm({ onSuccess, onNeedsVerification }) {
             setPendingUserId(null)
             setLoginEmail('')
             setLoginPassword('')
-            onSuccess(data.token, data.user.email)
+            onSuccess(null, data.user.email)
           }}
           onBack={() => {
             setRequiresTwoFA(false)

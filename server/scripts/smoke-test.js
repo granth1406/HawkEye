@@ -42,9 +42,15 @@ function check(name, ok, detail) {
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${ok || !detail ? '' : `  -> ${detail}`}`);
 }
 
-async function req(method, urlPath, { token, body, form, raw } = {}) {
+// The session is an httpOnly cookie, so this client keeps one like a browser
+// would. `token` is now only a flag meaning "send the session": there is no
+// token in any response body to send instead.
+let sessionCookie = null;
+
+async function req(method, urlPath, { token, body, form, raw, cookie } = {}) {
   const headers = {};
-  if (token) headers.Authorization = `Bearer ${token}`;
+  const jar = cookie === undefined ? sessionCookie : cookie;
+  if (jar && (token || cookie)) headers.Cookie = jar;
   let payload;
   if (form) {
     payload = form;
@@ -53,6 +59,13 @@ async function req(method, urlPath, { token, body, form, raw } = {}) {
     payload = JSON.stringify(body);
   }
   const res = await fetch(`${BASE}${urlPath}`, { method, headers, body: payload });
+  const setCookie = res.headers.getSetCookie ? res.headers.getSetCookie() : [];
+  const session = setCookie.find((c) => c.startsWith('hawkeye_session='));
+  if (process.env.SMOKE_DEBUG_COOKIE) console.log('DBG', urlPath, JSON.stringify(setCookie));
+  if (session) {
+    const value = session.split(';')[0];
+    sessionCookie = value.endsWith('hawkeye_session=') ? null : value;
+  }
   const text = await res.text();
   let json;
   try {
@@ -60,7 +73,7 @@ async function req(method, urlPath, { token, body, form, raw } = {}) {
   } catch (e) {
     json = raw ? text : null;
   }
-  return { status: res.status, body: json, text };
+  return { status: res.status, body: json, text, headers: res.headers };
 }
 
 // ---------------------------------------------------------------- stub APIs
@@ -295,17 +308,33 @@ async function main() {
   );
 
   r = await req('POST', '/api/auth/verify-email', { body: { email, code: otpCode } });
-  check('the emailed code verifies the account', r.status === 200 && r.body?.verified === true && !!r.body?.token, `${r.status} ${r.text}`);
+  check(
+    'the emailed code verifies the account and starts a session',
+    r.status === 200 && r.body?.verified === true && !!sessionCookie,
+    `${r.status} ${r.text}`
+  );
 
+  // Regression guard for the auth bypass: an already-verified address must never
+  // be handed a session here. Anyone who knows an address could otherwise sign
+  // in as that account with no code and no second factor.
   r = await req('POST', '/api/auth/verify-email', { body: { email, code: otpCode } });
-  check('the same code cannot be reused', r.body?.alreadyVerified === true || r.status === 400, `${r.status} ${r.text}`);
+  check(
+    'a second verify-email for the same address grants no session',
+    r.status === 409 && r.body?.alreadyVerified === true && !r.body?.token,
+    `${r.status} ${r.text}`
+  );
+  check(
+    'the already-verified branch sets no session cookie',
+    !(r.headers.get('set-cookie') || '').includes('hawkeye_session'),
+    r.headers.get('set-cookie') || 'no Set-Cookie header'
+  );
 
   r = await req('POST', '/api/auth/login', { body: { email, password: 'wrong-password' } });
   check('login with wrong password is rejected', r.status === 400, `${r.status}`);
 
   r = await req('POST', '/api/auth/login', { body: { email, password } });
-  const token = r.body?.token;
-  check('login returns a JWT', r.status === 200 && !!token, `${r.status} ${r.text}`);
+  const token = sessionCookie;
+  check('login starts a session in an httpOnly cookie', r.status === 200 && !!token && !r.body?.token, `${r.status} ${r.text}`);
 
   r = await req('GET', '/api/auth/stats');
   check('stats requires auth', r.status === 401, `${r.status}`);
@@ -399,7 +428,22 @@ async function main() {
     stats.filesScanned === 1 && stats.urlsScanned === 2 && stats.passwordsChecked === 3,
     JSON.stringify({ f: stats.filesScanned, u: stats.urlsScanned, p: stats.passwordsChecked })
   );
-  check('stats history includes the password check', (stats.history || []).some((h) => h.type === 'Password'), JSON.stringify(stats.history?.map((h) => h.type)));
+  check('stats history includes the password check', (stats.history || []).some((h) => h.typeLabel === 'Password'), JSON.stringify(stats.history?.map((h) => h.typeLabel)));
+
+  // ---- a feed lookup is not a scan
+  const beforeLookup = (await req('GET', '/api/auth/stats', { token })).body || {};
+  r = await req('GET', '/api/feeds/lookup?q=example.com', { token });
+  check('a feed lookup answers', r.status === 200 && !!r.body?.kind, `${r.status} ${r.text}`);
+  const afterLookup = (await req('GET', '/api/auth/stats', { token })).body || {};
+  check(
+    'a feed lookup does not land in scan history',
+    afterLookup.totalScans === beforeLookup.totalScans && afterLookup.urlsScanned === beforeLookup.urlsScanned,
+    `total ${beforeLookup.totalScans} -> ${afterLookup.totalScans}, urls ${beforeLookup.urlsScanned} -> ${afterLookup.urlsScanned}`
+  );
+
+  // ---- uploads are scratch space, not a public directory
+  r = await req('GET', '/uploads/anything.bin');
+  check('an uploaded file is not downloadable from /uploads', r.status === 404, `${r.status}`);
 
   // ---- 2FA lifecycle
   r = await req('POST', '/api/2fa/initiate', { token });
@@ -439,11 +483,11 @@ async function main() {
   check('wrong 2FA login code is rejected', r.status === 401, `${r.status}`);
 
   r = await req('POST', '/api/2fa/verify-login', { body: { userId: pendingUserId, token: totp() } });
-  const twoFaToken = r.body?.token;
-  check('2FA login with a TOTP code returns a JWT', r.status === 200 && !!twoFaToken, `${r.status} ${r.text}`);
+  const twoFaToken = sessionCookie;
+  check('2FA login with a TOTP code starts a session', r.status === 200 && !!twoFaToken && !r.body?.token, `${r.status} ${r.text}`);
 
   r = await req('POST', '/api/2fa/verify-login', { body: { userId: pendingUserId, token: backupCodes[0], useBackupCode: true } });
-  check('backup code can be used to log in', r.status === 200 && !!r.body?.token, `${r.status} ${r.text}`);
+  check('backup code can be used to log in', r.status === 200 && !!sessionCookie && !r.body?.token, `${r.status} ${r.text}`);
 
   r = await req('POST', '/api/2fa/verify-login', { body: { userId: pendingUserId, token: backupCodes[0], useBackupCode: true } });
   check('a used backup code cannot be reused', r.status === 401, `${r.status}`);
@@ -491,20 +535,28 @@ async function main() {
   const ok2 = await waitForHealth(NOKEY_PORT);
   check('server starts without any third-party API keys', ok2);
 
+  // The second server sets its own cookie, so this client reads it from the
+  // response and sends it back like a browser would.
   const post2 = async (p, opts) => {
     const res = await fetch(`http://127.0.0.1:${NOKEY_PORT}${p}`, opts);
-    return { status: res.status, body: await res.json().catch(() => null) };
+    const cookies = res.headers.getSetCookie ? res.headers.getSetCookie() : [];
+    const session = cookies.find((c) => c.startsWith('hawkeye_session='));
+    return {
+      status: res.status,
+      body: await res.json().catch(() => null),
+      cookie: session ? session.split(';')[0] : null,
+    };
   };
   const login2 = await post2('/api/auth/login', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ email, password }),
   });
-  const token2 = login2.body?.token;
+  const token2 = login2.cookie;
 
   const form2 = new FormData();
   form2.append('file', new Blob([Buffer.from('no key')]), 'nokey.txt');
-  const fileNoKey = await post2('/api/scan/file', { method: 'POST', headers: { Authorization: `Bearer ${token2}` }, body: form2 });
+  const fileNoKey = await post2('/api/scan/file', { method: 'POST', headers: { Cookie: token2 }, body: form2 });
   // With no key the local analysis still answers, and says which engine is missing.
   check(
     'file scan answers from the local analysis when VT is not configured',
@@ -517,7 +569,7 @@ async function main() {
 
   const urlNoKey = await post2('/api/url/scan', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token2}` },
+    headers: { 'Content-Type': 'application/json', Cookie: token2 },
     body: JSON.stringify({ url: 'https://example.com' }),
   });
   check(

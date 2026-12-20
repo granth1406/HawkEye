@@ -2,6 +2,7 @@ import React, { useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import AppShell from '../components/AppShell'
 import EmailVerify from '../components/EmailVerify'
+import { getSessionUser, rememberUser } from '../lib/api'
 
 /**
  * Standalone verification screen, so a link or a redirect can land here.
@@ -13,13 +14,12 @@ export default function VerifyEmailPage() {
   const navigate = useNavigate()
   const [notice, setNotice] = useState(null)
   const email = params.get('email') || ''
-  const user = typeof localStorage !== 'undefined' ? localStorage.getItem('hawkeye_user') : null
+  const user = getSessionUser()
 
-  const onVerified = (token, verifiedUser) => {
-    if (token) {
-      localStorage.setItem('hawkeye_token', token)
-      localStorage.setItem('hawkeye_user', (verifiedUser && verifiedUser.email) || email)
-    }
+  const onVerified = (verifiedUser) => {
+    // The server set the session cookie on a successful verification; this only
+    // remembers the name to show in the shell.
+    rememberUser((verifiedUser && verifiedUser.email) || email)
     setNotice('Verified. Taking you to the console…')
     setTimeout(() => navigate('/dashboard'), 700)
   }

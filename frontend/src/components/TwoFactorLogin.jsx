@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { LockIcon, ExclamationIcon } from './Icons'
-import { API_BASE } from '../lib/api'
+import { API_BASE, rememberUser, withSession } from '../lib/api'
 
 /**
  * Seconds left on a server-side lock, ticking down to zero.
@@ -50,11 +50,11 @@ export default function TwoFactorLogin({ userId, onSuccess, onBack }) {
     setLoading(true)
     setError('')
     try {
-      const response = await fetch(`${API_BASE}/2fa/verify-login`, {
+      const response = await fetch(`${API_BASE}/2fa/verify-login`, withSession({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ userId, token: token.replace(/\s/g, ''), useBackupCode }),
-      })
+      }))
       const data = await response.json()
 
       if (!response.ok) {
@@ -77,8 +77,8 @@ export default function TwoFactorLogin({ userId, onSuccess, onBack }) {
 
       setAttemptsRemaining(null)
       setLockedUntil(null)
-      localStorage.setItem('hawkeye_token', data.token)
-      localStorage.setItem('hawkeye_user', data.user.name || data.user.email)
+      // The session arrived as an httpOnly cookie; only the display name is kept.
+      rememberUser(data.user.name || data.user.email)
       onSuccess(data)
     } catch (err) {
       setError(err.message || 'Invalid code')

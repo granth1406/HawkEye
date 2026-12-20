@@ -1,5 +1,7 @@
 import React, { useEffect, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { YaraPanel, ClamavPanel, DocumentPanel, DomainPanel, ChainPanel, ArchivePanel } from './EnginePanels'
+import { formatFullStamp, typeLabel } from '../../lib/scans'
 
 /* Verdict → pill class. The app's own verdict vocabulary is
    safe | suspicious | malicious | unknown, plus the breach states the
@@ -539,8 +541,50 @@ function ScanProgress({ stage, elapsed }) {
   )
 }
 
+/* Which scan is on screen when it is a restored one, and that it is not live.
+   Sits inside the panel so it travels with the verdict it describes. */
+function RestoredNote({ scan }) {
+  return (
+    <div className="px-4 pt-3">
+      <div className="panel-sunken px-3 py-2">
+        <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+          <span className="font-mono text-[9px] uppercase tracking-[0.1em] text-ink-300 border border-line-strong bg-ink-800 rounded px-1.5 py-[1px]">
+            last scan
+          </span>
+          <span className="font-mono text-[10px] uppercase tracking-[0.08em] text-ink-500">{typeLabel(scan)}</span>
+          <span className="font-mono text-[10.5px] text-ink-200 break-all">{scan.target}</span>
+        </div>
+        <div className="mt-1 flex flex-wrap items-baseline gap-x-2 gap-y-[2px]">
+          <span className="font-mono text-[10.5px] text-ink-400">{formatFullStamp(scan.createdAt)}</span>
+          <span className="text-[10.5px] text-ink-400">not a live result, run a scan above to replace it</span>
+          <Link
+            to={`/scans/${scan.id}`}
+            className="ml-auto font-mono text-[9.5px] uppercase tracking-[0.1em] text-accent-500 hover:text-accent-400"
+          >
+            full report →
+          </Link>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/* The small line in the panel header: which state the panel is in, and for a
+   finished scan when it ran and how long it took. A restored scan already says
+   when it ran in its own line below, so the header keeps only the duration. */
+function metaText({ scan, scanning, stage, pending, error }) {
+  if (scanning) return stage?.stage === 'uploading' || !stage ? 'uploading' : `analysing · check ${stage.attempt || 0}`
+  if (pending) return 'still analysing'
+  if (error) return 'failed'
+  if (!scan) return 'idle'
+  const duration = scan.durationMs != null ? `${(scan.durationMs / 1000).toFixed(1)}s` : ''
+  if (scan.restored) return duration || 'last scan'
+  return `${stamp(scan.at)}${duration ? ` · ${duration}` : ''}`
+}
+
 export default function VerdictPanel({
   scan,
+  loading = false,
   idle = false,
   scanning = false,
   stage = null,
@@ -554,17 +598,10 @@ export default function VerdictPanel({
     <section className="panel flex flex-col" aria-label="Scan verdict">
       <div className="panel-head">
         <h2 className="panel-title">{scan ? TITLES[scan.type] : 'Verdict'}</h2>
-        <span className="panel-meta">
-          {scanning
-            ? stage?.stage === 'uploading' || !stage
-              ? 'uploading'
-              : `analysing · check ${stage.attempt || 0}`
-            : pending
-            ? 'still analysing'
-            : error
-            ? 'failed' : scan ? `${stamp(scan.at)}${scan.durationMs != null ? ` · ${(scan.durationMs / 1000).toFixed(1)}s` : ''}` : 'idle'}
-        </span>
+        <span className="panel-meta">{metaText({ scan, scanning, stage, pending, error })}</span>
       </div>
+
+      {scan?.restored && <RestoredNote scan={scan} />}
 
       <div className="p-4 flex-1">
         {scanning ? (
@@ -607,6 +644,11 @@ export default function VerdictPanel({
                 TRY AGAIN
               </button>
             )}
+          </div>
+        ) : !scan && loading ? (
+          <div className="h-full min-h-[260px] flex flex-col items-center justify-center text-center gap-2" role="status" aria-live="polite">
+            <div className="animate-spin rounded-full h-5 w-5 border-t-2 border-b-2 border-ink-500" aria-hidden="true" />
+            <p className="font-mono text-[10.5px] uppercase tracking-[0.1em] text-ink-500">loading your last scan…</p>
           </div>
         ) : !scan ? (
           <div className="h-full min-h-[260px] flex flex-col items-center justify-center text-center gap-2">

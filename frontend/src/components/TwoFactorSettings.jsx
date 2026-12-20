@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { LockIcon, CheckCircleIcon, ExclamationIcon, DownloadIcon, CopyIcon } from './Icons'
 import TwoFactorSetup from './TwoFactorSetup'
-import { API_BASE } from '../lib/api'
+import { API_BASE, withSession } from '../lib/api'
 
 /**
  * The Two-factor card on the overview.
@@ -30,7 +30,7 @@ export default function TwoFactorSettings({ token }) {
 
   const fetch2FAStatus = async () => {
     try {
-      const response = await fetch(`${API_BASE}/2fa/status`, { headers: { Authorization: `Bearer ${token}` } })
+      const response = await fetch(`${API_BASE}/2fa/status`, withSession())
       const data = await response.json()
       if (response.ok) setStatus(data)
     } catch (err) {
@@ -63,11 +63,11 @@ export default function TwoFactorSettings({ token }) {
     }
     setBusy(true)
     try {
-      const response = await fetch(`${API_BASE}${path}`, {
+      const response = await fetch(`${API_BASE}${path}`, withSession({
         method: 'POST',
-        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ password, token: code.trim(), useBackupCode }),
-      })
+      }))
       const data = await response.json()
       if (!response.ok) throw new Error(data.error || 'That did not work')
 

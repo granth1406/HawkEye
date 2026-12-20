@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { API_BASE } from '../lib/api'
+import { API_BASE, clearSession, endSession, hasSession, withSession } from '../lib/api'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import SecurityDialog from './SecurityDialog'
 
@@ -21,20 +21,22 @@ const icons = {
   search: 'M11 4a7 7 0 100 14 7 7 0 000-14zM20 20l-4.2-4.2',
   logout: 'M15 4h3a2 2 0 012 2v12a2 2 0 01-2 2h-3M10 16l-4-4 4-4M6 12h11',
   menu: 'M4 7h16M4 12h16M4 17h16',
+  settings:
+    'M12 15a3 3 0 100-6 3 3 0 000 6zM19.4 15a1.7 1.7 0 00.3 1.9l.1.1a2 2 0 11-2.8 2.8l-.1-.1a1.7 1.7 0 00-1.9-.3 1.7 1.7 0 00-1 1.5V21a2 2 0 11-4 0v-.1a1.7 1.7 0 00-1.1-1.5 1.7 1.7 0 00-1.9.3l-.1.1a2 2 0 11-2.8-2.8l.1-.1a1.7 1.7 0 00.3-1.9 1.7 1.7 0 00-1.5-1H3a2 2 0 110-4h.1a1.7 1.7 0 001.5-1.1 1.7 1.7 0 00-.3-1.9l-.1-.1a2 2 0 112.8-2.8l.1.1a1.7 1.7 0 001.9.3H9a1.7 1.7 0 001-1.5V3a2 2 0 114 0v.1a1.7 1.7 0 001 1.5 1.7 1.7 0 001.9-.3l.1-.1a2 2 0 112.8 2.8l-.1.1a1.7 1.7 0 00-.3 1.9V9a1.7 1.7 0 001.5 1H21a2 2 0 110 4h-.1a1.7 1.7 0 00-1.5 1z',
 }
 
-// Scanning happens in the console tabs on the overview, so the rail has one
-// workspace entry instead of one per scanner.
+// Scanning is one console page with a tab per target type, so the rail has one
+// entry for it rather than one per scanner.
 const WORKSPACE_NAV = [
   { label: 'Overview', to: '/dashboard', icon: 'overview', match: (p) => p === '/dashboard' },
+  { label: 'New scan', to: '/scan', icon: 'shield', match: (p) => p === '/scan' },
+  { label: 'Scan history', to: '/scans', icon: 'clock', match: (p) => p === '/scans' || p.startsWith('/scans/') },
   { label: 'Threat News', to: '/threat-news', icon: 'mail', match: (p) => p === '/threat-news' },
+  { label: 'Settings', to: '/settings', icon: 'settings', match: (p) => p === '/settings' },
 ]
 
 // Two-factor is not a destination: it is offered after sign-in and managed from
 // the avatar menu, so the rail carries no entry for it.
-const ACCOUNT_NAV = [
-  { label: 'Scan History', to: '/dashboard#scan-history', icon: 'clock', hash: '#scan-history' },
-]
 
 /**
  * Operator shell: fixed left rail, top bar, and the page body.
@@ -50,8 +52,6 @@ export default function AppShell({
   backendOnline = null,
   historyCount = null,
   token = null,
-  searchValue = '',
-  onSearch = null,
   onLogout = null,
 }) {
   const location = useLocation()
@@ -63,14 +63,12 @@ export default function AppShell({
   // lightweight probe so the chip never claims a state it has not seen.
   const [probedOnline, setProbedOnline] = useState(null)
   const menuRef = useRef(null)
-  const searchRef = useRef(null)
 
   useEffect(() => {
     if (backendOnline !== null && backendOnline !== undefined) return
-    const token = localStorage.getItem('hawkeye_token')
-    if (!token) return
+    if (!hasSession()) return
     let cancelled = false
-    fetch(`${API_BASE}/auth/stats`, { headers: { Authorization: `Bearer ${token}` } })
+    fetch(`${API_BASE}/auth/stats`, withSession())
       .then((res) => {
         if (!cancelled) setProbedOnline(res.ok)
       })
@@ -91,11 +89,6 @@ export default function AppShell({
         setMenuOpen(false)
         setRailOpen(false)
       }
-      // ⌘K / Ctrl+K focuses the target filter, as the hint in the field says.
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k' && searchRef.current) {
-        e.preventDefault()
-        searchRef.current.focus()
-      }
     }
     document.addEventListener('mousedown', onDown)
     document.addEventListener('keydown', onKey)
@@ -107,8 +100,9 @@ export default function AppShell({
 
   const handleLogout = () => {
     setMenuOpen(false)
-    localStorage.removeItem('hawkeye_token')
-    localStorage.removeItem('hawkeye_user')
+    // Clearing the cookie is the server's job; the page can only ask for it.
+    endSession()
+    clearSession()
     if (onLogout) onLogout()
     navigate('/')
   }
@@ -119,10 +113,11 @@ export default function AppShell({
     return location.pathname === item.to
   }
 
+  const canManageSecurity = Boolean(user)
   const online = backendOnline !== null && backendOnline !== undefined ? backendOnline : probedOnline
   // With no session there is nothing to probe, so say that instead of claiming a
   // check that is never going to finish.
-  const signedOut = !user && typeof localStorage !== 'undefined' && !localStorage.getItem('hawkeye_token')
+  const signedOut = !user && !hasSession()
   const statusLabel = signedOut ? 'signed out' : online === false ? 'offline' : online ? 'apis online' : 'checking'
   const initials = (user || '?').trim().charAt(0).toUpperCase()
 
@@ -160,26 +155,7 @@ export default function AppShell({
                     {active && <span className="absolute left-0 top-1.5 bottom-1.5 w-[2px] bg-accent-500 rounded-full" />}
                     <Icon path={icons[item.icon]} className={`w-[15px] h-[15px] ${active ? 'text-accent-500' : 'text-ink-400'}`} />
                     <span className="truncate">{item.label}</span>
-                  </Link>
-                </li>
-              )
-            })}
-          </ul>
-
-          <p className="nav-group-label">Account</p>
-          <ul className="px-2 space-y-[2px]">
-            {ACCOUNT_NAV.map((item) => {
-              const active = isActive(item)
-              return (
-                <li key={item.label}>
-                  <Link
-                    to={item.to}
-                    onClick={() => setRailOpen(false)}
-                    className={`nav-item ${active ? 'nav-item-active' : ''}`}
-                  >
-                    <Icon path={icons[item.icon]} className={`w-[15px] h-[15px] ${active ? 'text-accent-500' : 'text-ink-400'}`} />
-                    <span className="truncate">{item.label}</span>
-                    {item.label === 'Scan History' && historyCount !== null && (
+                    {item.label === 'Scan history' && historyCount !== null && historyCount !== undefined && (
                       <span className="ml-auto font-mono text-[10px] text-ink-300">{historyCount}</span>
                     )}
                   </Link>
@@ -228,24 +204,6 @@ export default function AppShell({
           </p>
 
           <div className="ml-auto flex items-center gap-2.5">
-            {onSearch && (
-              <div className="relative hidden md:block">
-                <Icon path={icons.search} className="w-3.5 h-3.5 text-ink-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-                <input
-                  ref={searchRef}
-                  type="search"
-                  value={searchValue}
-                  onChange={(e) => onSearch(e.target.value)}
-                  placeholder="filter history"
-                  aria-label="Filter scan history"
-                  className="w-[210px] bg-ink-900 border border-line-strong rounded-md pl-8 pr-12 py-[5px] text-[12px] text-ink-100 placeholder:text-ink-500 focus:outline-none focus:border-accent-600"
-                />
-                <kbd className="absolute right-2 top-1/2 -translate-y-1/2 font-mono text-[9px] text-ink-500 border border-line-strong rounded px-1 py-[1px]">
-                  ⌘K
-                </kbd>
-              </div>
-            )}
-
             <span className="hidden sm:flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-[0.1em] text-ink-300">
               <span className={`dot ${online === false ? 'bg-red-400' : online ? 'bg-accent-500' : 'bg-ink-500'}`} />
               {statusLabel}
@@ -274,7 +232,14 @@ export default function AppShell({
                   >
                     Dashboard
                   </button>
-                  {token && (
+                  <button
+                    onClick={() => { setMenuOpen(false); navigate('/settings') }}
+                    className="w-full text-left px-2 py-1.5 text-[12.5px] text-ink-200 hover:bg-ink-800 rounded"
+                    role="menuitem"
+                  >
+                    Settings
+                  </button>
+                  {canManageSecurity && (
                     <button
                       onClick={() => { setMenuOpen(false); setSecurityOpen(true) }}
                       className="w-full text-left px-2 py-1.5 text-[12.5px] text-ink-200 hover:bg-ink-800 rounded"
@@ -298,8 +263,8 @@ export default function AppShell({
 
         <main className="flex-1 px-4 lg:px-5 py-4">{children}</main>
 
-        {token && (
-          <SecurityDialog isOpen={securityOpen} onClose={() => setSecurityOpen(false)} token={token} />
+        {canManageSecurity && (
+          <SecurityDialog isOpen={securityOpen} onClose={() => setSecurityOpen(false)} token={token || user} />
         )}
       </div>
     </div>

@@ -1,9 +1,12 @@
 # HawkEye
 
 A security scanner web app: check files for malware, check URLs for phishing and
-malware, check whether a password has appeared in a data breach, and check
-whether an email address shows up in known breaches. Accounts, scan history and
-two-factor authentication are included.
+malware, and check whether a password has appeared in a data breach. Accounts,
+scan history and two-factor authentication are included.
+
+There is no email-breach lookup. HaveIBeenPwned's account API is a paid endpoint
+and the code for it is gone, not broken: no route, no controller, no UI. The
+password checker uses the free k-anonymity range API and does not need a key.
 
 Stack: React 18 + Vite + Tailwind (frontend), Node.js + Express 5 + MongoDB
 (backend), with VirusTotal and Google Safe Browsing as the
@@ -22,9 +25,10 @@ external intelligence sources.
 | Threat feeds | URLhaus, MalwareBazaar, OpenPhish and AbuseIPDB as a FEEDS tab in the console: one lookup across every feed that handles the value, a row per feed | free keys (only for AbuseIPDB) |
 | Local heuristics | Parses the file or URL itself - PE headers, Office macros, archives, entropy, strings, lookalike hosts - and scores it with a reason for every signal. No network, so it answers with no key, a rate limit, or an outage. Never calls anything clean | none |
 | Password checker | k-anonymity lookup against Pwned Passwords (only a 5-character SHA-1 prefix leaves the server), plus strength and severity | none |
-| Accounts | Email/password (bcrypt) or Google Sign-In, JWT sessions (7 days) | `JWT_SECRET` |
+| Accounts | Email/password (bcrypt) or Google Sign-In, JWT sessions (7 days) in an httpOnly cookie | `JWT_SECRET` |
 | Two-factor auth | TOTP setup with QR code, 10 single-use backup codes, login challenge, disable/regenerate | `ENCRYPTION_KEY` |
 | Dashboard | Per-user totals, weekly activity chart, results split, recent scan history | MongoDB |
+| Settings | Account details, change password, 2FA, today's allowance, and per-account API keys that override the server's `.env` values. A saved key is never shown back | MongoDB |
 
 ## Layout
 
@@ -145,6 +149,7 @@ The password `2fa` shows the two-factor step.
 | `/login` | The only auth screen: Login and Signup tabs, Google Sign-In, email verification on signup |
 | `/dashboard` | The console. Signed out, it redirects to `/login`; logout returns to `/` |
 | `/threat-news` | Threat News: live threat entries and security headlines, one list |
+| `/settings` | Account, API keys, password, two-factor, scan allowance, preferences |
 | `/verify-email` | The six-digit code screen signup lands on |
 | anything else | Not found, with links to the landing and the console |
 
@@ -165,17 +170,32 @@ cd ../server && SERVE_FRONTEND=true npm start   # serves API + built UI on :5000
 
 ## API
 
-All scan routes need `Authorization: Bearer <jwt>` from `/api/auth/login`.
+All routes except register / login / verify / resend / google need a session.
+Signing in sets an **httpOnly cookie** (`hawkeye_session`) and returns the user
+only - the JWT is never in a response body, so no script on the page can read it.
+A client that cannot hold cookies can still send `Authorization: Bearer <jwt>`,
+but the API never hands the token out.
+
+```bash
+# curl, with a cookie jar instead of a token variable
+curl -c jar.txt -H 'Content-Type: application/json' \
+     -d '{"email":"you@example.com","password":"..."}' \
+     http://localhost:5000/api/auth/login
+curl -b jar.txt http://localhost:5000/api/auth/stats
+```
 
 | Method | Path | Body / form | Result |
 | --- | --- | --- | --- |
 | GET | `/api/health` | | server + DB status |
 | POST | `/api/auth/register` | `{name, email, password}` | created user id |
-| POST | `/api/auth/login` | `{email, password}` | `{token, user}`, `{requiresTwoFactor, userId}`, or `EMAIL_NOT_VERIFIED` (403) |
-| POST | `/api/auth/verify-email` | `{email, code}` | `{verified, token, user}`, or `OTP_INVALID` / `OTP_EXPIRED` / `OTP_LOCKED` |
+| POST | `/api/auth/login` | `{email, password}` | sets the session cookie and returns `{user}`, or `{requiresTwoFactor, userId}`, or `EMAIL_NOT_VERIFIED` (403) |
+| POST | `/api/auth/logout` | | clears the session cookie |
+| POST | `/api/auth/verify-email` | `{email, code}` | `{verified, user}` and the session cookie on a first verification; `EMAIL_ALREADY_VERIFIED` (409) with no session if the address was verified already, so this endpoint can never sign anyone in |
 | POST | `/api/auth/resend-otp` | `{email}` | sends a new code; `OTP_COOLDOWN` with `retryAfterSeconds` inside the 60 s window |
-| POST | `/api/auth/google` | `{googleToken}` | `{token, user}` |
-| GET | `/api/auth/stats` | | totals, history, weekly chart data. Verdicts that could not be checked are counted in `unknownScans`, not in `cleanScans` |
+| POST | `/api/auth/google` | `{googleToken}` | sets the session cookie and returns `{user}` |
+| GET | `/api/auth/stats?tz=` | | totals, `scansToday`, today's `quota`, the recent history rows and seven-day chart data. `tz` is an IANA zone (the browser sends its own); the chart buckets by that calendar day and falls back to UTC. Verdicts that could not be checked are counted in `unknownScans`, not in `cleanScans` |
+| GET | `/api/scans?limit=&offset=&type=&verdict=&q=&sort=&dir=` | | one page of this account's reports as table rows: `id, type, typeLabel, target, verdict, threats, enginesHit, enginesTotal, durationMs, createdAt`. `sort` is one of `createdAt, type, target, verdict, durationMs` |
+| GET | `/api/scans/:id` | | the whole report for one scan, with `result` and `details`. `404` for an id that is not this account's |
 | POST | `/api/scan/file` | multipart `file` (max 32 MB) | `{id, verdict, hash, result, heuristics, engines: {yara, clamav}, document, virusTotal, warnings}`. `202` with `{id, status:'analysing', heuristics}` when VirusTotal has to analyse a new file |
 | GET | `/api/scan/file/:id` | | `202` while analysing (with `attempts`), `200` with the verdict once it finishes |
 | POST | `/api/url/scan` | `{url}` | `{id, verdict, safeBrowsing, virusTotal, heuristics, domain, warnings}` |
@@ -195,6 +215,50 @@ A scan never fails just because an engine is missing: the local analysis answers
 and the response names the engine it could not use in `virusTotal` and
 `warnings`. Only the upload itself (bad file, too large, not signed in) returns an
 error status.
+
+## Security model
+
+- **The session is an httpOnly cookie.** Signing in sets `hawkeye_session` with
+  `HttpOnly; SameSite=Lax; Path=/` (and `Secure` in production). No JWT appears in
+  any response body, so there is nothing in `localStorage` for an injected script
+  to steal. The frontend keeps only the display name there.
+- **CSRF.** `SameSite=Lax` is what stops another site's page from making a request
+  with the cookie attached. A cookie-authenticated request that changes state must
+  also carry an `Origin` this server knows (`server/middleware/auth.js`), which
+  covers a deployment that has to use `SameSite=None`.
+- **CSP.** `helmet` used to run with `contentSecurityPolicy: false`. It now sends a
+  real policy: scripts from this origin plus `accounts.google.com` (the Sign-In
+  client), `connect-src` limited to this origin and the configured frontend
+  origins, `object-src 'none'`, `frame-ancestors 'none'`. `style-src` allows inline
+  styles because React and recharts set them; that is the one relaxation, and it is
+  the usual one for a React app.
+- **Uploads are not public.** `server/uploads` is a scratch directory. It was
+  mounted with `express.static`, which meant a scan that crashed before its own
+  cleanup left the uploaded file downloadable by anyone who could guess the name.
+  Nothing is served from it now, it is created `0700`, and leftovers are swept.
+- **Per-user quota.** See the note under Known limits.
+
+## Per-account API keys
+
+The `.env` keys are the server's defaults. A signed-in account can set its own
+VirusTotal, Google Safe Browsing, Have I Been Pwned, Abuse.ch (URLhaus +
+MalwareBazaar) and AbuseIPDB keys on `/settings`, and its scans then use those
+instead. MongoDB, `JWT_SECRET`, `ENCRYPTION_KEY` and the ClamAV settings are
+server-owned: they have no entry in the settings surface, so no page or endpoint
+can change them.
+
+- Keys live in their own collection (`UserApiKey`), encrypted at rest with the
+  same `ENCRYPTION_KEY` and helper the 2FA secrets use.
+- **A saved key is never sent back.** The page shows `your key` / `server key` /
+  `no key`, and the only way to change one is to paste a new one. No endpoint
+  returns a value, a tail, a length or the ciphertext; `server/test/settings.test.js`
+  asserts that on the wire.
+- The engines read the key per request (`utils/userKeys.currentKey`), with the
+  account's keys held in an `AsyncLocalStorage` for the length of the request. An
+  account with no keys of its own behaves exactly as before.
+- Clearing a key falls back to the server value.
+- Shared caches (the MalwareBazaar blocklist, the Threat News feed cache) are
+  built once for the whole server and keep using the server key.
 
 ## Accounts and sign-in rules
 
@@ -256,9 +320,30 @@ minutes. Code verification and code resends have their own limiters.
 
 ## Tests
 
-The smoke test starts the API against a throwaway database with the external
-APIs replaced by a local stub, then exercises every route end to end (auth,
-all four scanners, stats, and the full 2FA lifecycle):
+```bash
+cd server
+npm install
+npm test
+```
+
+`npm test` runs vitest. It needs no MongoDB and no API keys: each suite starts the
+API against an in-memory MongoDB (`mongodb-memory-server`, which downloads a
+`mongod` binary on first run) with the third-party services answered by a local
+stub. Six files, nineteen tests:
+
+| File | What it holds |
+| --- | --- |
+| `test/auth.test.js` | the session cookie, no token in any body, logout, and the regression guard for the `verify-email` bypass |
+| `test/quota.test.js` | the per-user daily and hourly allowances, and that one account's spend is not another's |
+| `test/uploads.test.js` | `/uploads` is not served, even when a file is sitting there |
+| `test/feeds.test.js` | a feed lookup is not a scan, and one account's lookup is invisible to another |
+| `test/heuristics.test.js` | the whole `scripts/heuristic-tests.js` fixture suite, as one assertion |
+| `test/smoke.test.js` | the whole end-to-end smoke suite below, as one assertion |
+
+The smoke test on its own starts the API against a throwaway database with the
+external APIs replaced by a local stub, then exercises every route end to end
+(auth, all four scanners, stats, and the full 2FA lifecycle). It is 58 checks and
+it is what `test/smoke.test.js` runs:
 
 ```bash
 cd server
@@ -454,7 +539,13 @@ one that is unreachable or rate limited says so on the page.
   the Google button is rejected by Google and email/password login is the way in.
 - VirusTotal's free tier is rate limited (4 requests/minute). A file scan can
   take a few seconds while the analysis finishes.
-- Uploads are deleted after each scan; `server/uploads` only holds in-flight files.
+- Uploads are deleted after each scan; `server/uploads` only holds in-flight files
+  and is never served over HTTP. Anything a crash left behind is swept at startup
+  and hourly once it is older than `UPLOAD_TTL_MINUTES`.
+- One account has a daily and an hourly allowance (`SCAN_DAILY_LIMIT`,
+  `SCAN_HOURLY_LIMIT`, `UPLOAD_DAILY_LIMIT`, `UPLOAD_DAILY_BYTES`), so a single
+  account cannot spend the shared VirusTotal key or fill the disk. The allowance
+  is per user, never per IP, and resets at midnight UTC.
 - Scan verdicts are a signal, not a guarantee: a clean result means "no engine
   flagged it", not "this file is safe".
 - The YARA engine is a subset of the language, not libyara: rules that use

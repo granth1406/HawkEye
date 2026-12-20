@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { API_BASE } from '../lib/api'
+import { API_BASE, withSession } from '../lib/api'
 
 const CODE_LENGTH = 6
 const IS_MOCK = import.meta.env.VITE_MOCK_API === 'true'
@@ -81,21 +81,29 @@ export default function EmailVerify({ email, initialCooldown = 60, onVerified, o
     setStatus('checking')
     setMessage(null)
     try {
-      const res = await fetch(`${API_BASE}/auth/verify-email`, {
+      const res = await fetch(`${API_BASE}/auth/verify-email`, withSession({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email, code }),
-      })
+      }))
       const data = await res.json().catch(() => ({}))
 
       if (res.ok && data.verified) {
         setStatus('success')
         setMessage({ text: 'Email verified. Signing you in…', tone: 'ok' })
-        if (onVerified) onVerified(data.token, data.user)
+        if (onVerified) onVerified(data.user)
         return
       }
 
       setStatus('error')
+      if (data.code === 'EMAIL_ALREADY_VERIFIED') {
+        // The address was verified already, and this endpoint deliberately does
+        // not sign anyone in from here: a code screen must not become a way
+        // past the password and the second factor.
+        setMessage({ text: 'This address is already verified. Sign in instead.', tone: 'info' })
+        if (onBack) onBack()
+        return
+      }
       if (data.code === 'OTP_EXPIRED') {
         setMessage({ text: 'That code has expired. Send a new one.', tone: 'error' })
       } else if (data.code === 'OTP_LOCKED') {
@@ -125,11 +133,11 @@ export default function EmailVerify({ email, initialCooldown = 60, onVerified, o
     setResending(true)
     setMessage(null)
     try {
-      const res = await fetch(`${API_BASE}/auth/resend-otp`, {
+      const res = await fetch(`${API_BASE}/auth/resend-otp`, withSession({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email }),
-      })
+      }))
       const data = await res.json().catch(() => ({}))
       if (res.ok) {
         setCooldown(data.retryAfterSeconds || 60)

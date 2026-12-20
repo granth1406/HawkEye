@@ -10,12 +10,11 @@ import { API_BASE } from './api'
  * Returns { ok, status, data, timedOut, networkError }. It never throws for an
  * HTTP status, an abort or a body that is not JSON.
  */
-async function send(method, path, { token, json, form, timeoutMs = 30000 } = {}) {
+async function send(method, path, { json, form, timeoutMs = 30000 } = {}) {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
 
   const headers = {}
-  if (token) headers.Authorization = `Bearer ${token}`
   let body
   if (form) {
     body = form
@@ -29,6 +28,8 @@ async function send(method, path, { token, json, form, timeoutMs = 30000 } = {})
       method,
       headers,
       body,
+      // The session is a cookie; this is what tells the browser to send it.
+      credentials: 'include',
       signal: controller.signal,
     })
     const text = await response.text()
@@ -81,7 +82,7 @@ export const POLL_MAX_ATTEMPTS = Math.floor(POLL_MAX_WAIT_MS / POLL_INTERVAL_MS)
  */
 export async function pollFileScan(
   id,
-  { token, onStage, shouldContinue = () => true, maxWaitMs = POLL_MAX_WAIT_MS, intervalMs = POLL_INTERVAL_MS } = {},
+  { onStage, shouldContinue = () => true, maxWaitMs = POLL_MAX_WAIT_MS, intervalMs = POLL_INTERVAL_MS } = {},
 ) {
   const startedAt = Date.now()
   let attempt = 0
@@ -93,7 +94,7 @@ export async function pollFileScan(
 
     attempt += 1
     const elapsedSeconds = Math.round((Date.now() - startedAt) / 1000)
-    const res = await getJson(`/scan/file/${id}`, { token, timeoutMs: 20000 })
+    const res = await getJson(`/scan/file/${id}`, { timeoutMs: 20000 })
     if (!shouldContinue()) return { kind: 'cancelled' }
 
     if (res.timedOut || res.networkError) {

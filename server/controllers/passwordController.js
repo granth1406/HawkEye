@@ -11,6 +11,8 @@ const PWNED_PASSWORDS_API =
  * Uses k-anonymity model for privacy
  */
 exports.checkPassword = async (req, res) => {
+  // Wall clock from the request to the stored report.
+  const startedAt = Date.now();
   const { password } = req.body;
   if (!password) return res.status(400).json({ error: 'No password provided' });
 
@@ -50,7 +52,7 @@ exports.checkPassword = async (req, res) => {
     }
 
     // Save scan report
-    await ScanReport.create({ 
+    const report = await ScanReport.create({ durationMs: Date.now() - startedAt,
       userId,
       type: 'password', 
       target: 'password-check', 
@@ -63,6 +65,7 @@ exports.checkPassword = async (req, res) => {
     });
 
     res.json({ 
+      id: report._id,
       breached: breachCount > 0, 
       breachCount,
       severity,
@@ -99,6 +102,7 @@ exports.checkPassword = async (req, res) => {
  * Check multiple passwords at once
  */
 exports.checkMultiplePasswords = async (req, res) => {
+  const startedAt = Date.now();
   const { passwords } = req.body;
   
   if (!passwords || !Array.isArray(passwords) || passwords.length === 0) {
@@ -150,7 +154,7 @@ exports.checkMultiplePasswords = async (req, res) => {
     }
 
     // Save bulk scan
-    await ScanReport.create({
+    await ScanReport.create({ durationMs: Date.now() - startedAt,
       userId,
       type: 'password',
       target: 'bulk-password-check',

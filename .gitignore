@@ -8,3 +8,4 @@ server/uploads/
 server/scripts/scan_reports.json
 .DS_Store
 *.log
+server/.cache/

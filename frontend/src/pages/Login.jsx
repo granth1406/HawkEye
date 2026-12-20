@@ -1,6 +1,7 @@
 import React from 'react'
 import { Link, Navigate, useNavigate } from 'react-router-dom'
 import AuthForm from '../components/AuthForm'
+import { hasSession } from '../lib/api'
 
 /**
  * The only way into the app. Login and Signup are tabs on one screen; a
@@ -12,13 +13,7 @@ export default function Login() {
 
   // Signed in already: go straight to the console, decided on the first render
   // so the form never flashes.
-  let hasSession = false
-  try {
-    hasSession = Boolean(localStorage.getItem('hawkeye_token'))
-  } catch (e) {
-    hasSession = false
-  }
-  if (hasSession) return <Navigate to="/dashboard" replace />
+  if (hasSession()) return <Navigate to="/dashboard" replace />
 
   return (
     <main className="min-h-screen bg-ink-950 text-ink-100 flex flex-col">

@@ -6,6 +6,7 @@ const rateLimit = require('express-rate-limit');
 const cors = require('cors');
 const fs = require('fs');
 const path = require('path');
+const { allowedOrigins, isAllowedOrigin, isProduction: isProd, LOCAL_ORIGIN } = require('./utils/origins');
 
 const PORT = process.env.PORT || 5000;
 const MONGO_URI = process.env.MONGO_URI;
@@ -55,11 +56,8 @@ app.use(express.urlencoded({ extended: true }));
 // CORS_ORIGIN unset, any localhost origin is allowed so `vite` can pick another
 // port. In production there is no default: the server refuses to start, because
 // the alternative is quietly accepting requests from every site on the internet.
-const corsList = (process.env.CORS_ORIGIN || '')
-  .split(',')
-  .map((origin) => origin.trim())
-  .filter(Boolean);
-const isProduction = process.env.NODE_ENV === 'production';
+const corsList = allowedOrigins();
+const isProduction = isProd();
 
 if (isProduction && corsList.length === 0) {
   console.error('[HawkEye] CORS_ORIGIN must list the allowed frontend origins in production.');
@@ -67,37 +65,94 @@ if (isProduction && corsList.length === 0) {
   process.exit(1);
 }
 
-const LOCAL_ORIGIN = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i;
-
 app.use(
   cors({
+    // The session is a cookie now, so the browser has to be told it may send
+    // one. Without this the cookie is set but never attached to an API call.
+    credentials: true,
     origin(origin, callback) {
-      // No Origin header: curl, server-to-server, or a same-origin navigation.
-      if (!origin) return callback(null, true);
-      if (corsList.length > 0) {
-        return corsList.includes(origin)
-          ? callback(null, true)
-          : callback(new Error(`Origin not allowed by CORS: ${origin}`));
-      }
-      if (LOCAL_ORIGIN.test(origin)) return callback(null, true);
+      if (isAllowedOrigin(origin)) return callback(null, true);
       return callback(new Error(`Origin not allowed by CORS: ${origin}`));
     },
   })
 );
 
-// The frontend talks to this API cross-origin in dev, and the Google Sign-In
-// script is loaded from accounts.google.com, so relax CSP/COEP rather than
-// silently breaking the app.
+// A real Content-Security-Policy, in place of the `contentSecurityPolicy: false`
+// that switched it off. What each allowance is for:
+//   script-src accounts.google.com  the Google Sign-In client
+//   frame-src  accounts.google.com  the button it renders in an iframe
+//   img-src data:                   the 2FA QR code is a data: URL
+//   style-src 'unsafe-inline'       Tailwind classes are static, but React sets
+//                                   inline styles and recharts draws with them
+//   connect-src                     the API itself, plus any configured frontend
+const cspConnect = ["'self'", ...corsList];
+if (!isProduction) cspConnect.push('http://localhost:*', 'http://127.0.0.1:*');
+
 app.use(
   helmet({
-    contentSecurityPolicy: false,
+    contentSecurityPolicy: {
+      useDefaults: false,
+      directives: {
+        'default-src': ["'self'"],
+        'script-src': ["'self'", 'https://accounts.google.com'],
+        'style-src': ["'self'", "'unsafe-inline'"],
+        'img-src': ["'self'", 'data:', 'blob:'],
+        'font-src': ["'self'", 'data:'],
+        'connect-src': cspConnect,
+        'frame-src': ['https://accounts.google.com'],
+        'object-src': ["'none'"],
+        'base-uri': ["'self'"],
+        'form-action': ["'self'"],
+        'frame-ancestors': ["'none'"],
+        ...(isProduction ? { 'upgrade-insecure-requests': [] } : {}),
+      },
+    },
     crossOriginResourcePolicy: { policy: 'cross-origin' },
+    // The API is not meant to be embedded; the SPA is served from the same
+    // origin in the single-port deploy.
+    referrerPolicy: { policy: 'no-referrer' },
   })
 );
 
 // Uploads directory is resolved from this file, not from the shell's cwd.
+// It is a scratch directory for a scan in progress: the scan deletes the file
+// when it is done, and nothing is ever served from it. It used to be mounted
+// with express.static, which meant a crashed scan left an uploaded file
+// downloadable by anyone who could guess its random name.
 const uploadsDir = path.join(__dirname, 'uploads');
 fs.mkdirSync(uploadsDir, { recursive: true });
+try {
+  fs.chmodSync(uploadsDir, 0o700);
+} catch (e) {
+  /* a filesystem without POSIX permissions: the sweep below still applies */
+}
+
+const UPLOAD_TTL_MS = Number(process.env.UPLOAD_TTL_MINUTES || 60) * 60 * 1000;
+
+/** Delete anything left behind by a scan that died before its own cleanup. */
+function sweepUploads() {
+  let removed = 0;
+  let entries = [];
+  try {
+    entries = fs.readdirSync(uploadsDir);
+  } catch (e) {
+    return;
+  }
+  const cutoff = Date.now() - UPLOAD_TTL_MS;
+  for (const name of entries) {
+    const file = path.join(uploadsDir, name);
+    try {
+      const stat = fs.statSync(file);
+      if (stat.isFile() && stat.mtimeMs < cutoff) {
+        fs.unlinkSync(file);
+        removed += 1;
+      }
+    } catch (e) {
+      /* another request cleaned it up first */
+    }
+  }
+  if (removed) console.log(`[HawkEye] Swept ${removed} leftover upload(s).`);
+}
 
 const limiter = rateLimit({
   windowMs: 60 * 1000, // 1 minute
@@ -106,8 +161,6 @@ const limiter = rateLimit({
   legacyHeaders: false,
 });
 app.use('/api', limiter);
-
-app.use('/uploads', express.static(uploadsDir));
 
 app.get('/api/health', (req, res) => {
   res.json({
@@ -125,6 +178,8 @@ const passwordRoutes = require('./routes/password');
 const twoFactorRoutes = require('./routes/twoFactor');
 const feedRoutes = require('./routes/feeds');
 const newsRoutes = require('./routes/news');
+const scanHistoryRoutes = require('./routes/scans');
+const settingsRoutes = require('./routes/settings');
 
 app.use('/api/auth', authRoutes);
 app.use('/api/scan', scanRoutes);
@@ -133,6 +188,10 @@ app.use('/api/password', passwordRoutes);
 app.use('/api/2fa', twoFactorRoutes);
 app.use('/api/feeds', feedRoutes);
 app.use('/api/news', newsRoutes);
+// Read-only: the history table and the per-scan report page.
+app.use('/api/scans', scanHistoryRoutes);
+// Account settings: the per-account API keys that override the env defaults.
+app.use('/api/settings', settingsRoutes);
 
 // Unknown API route -> JSON 404 instead of the SPA fallback / HTML error page
 app.use('/api', (req, res) => {
@@ -170,6 +229,8 @@ app.use((err, req, res, next) => {
 
 async function start() {
   try {
+    sweepUploads();
+    setInterval(sweepUploads, 60 * 60 * 1000).unref();
     await mongoose.connect(MONGO_URI, { serverSelectionTimeoutMS: 10000 });
     console.log('MongoDB connected');
     await normalizeStoredEmails();

@@ -7,6 +7,13 @@
  */
 const axios = require('axios');
 const openPhish = require('./openPhish');
+const userKeys = require('../userKeys');
+
+// The Auth-Key and the AbuseIPDB key are read per request, not at load: a signed
+// in account may have set its own, and utils/userKeys hands back the env value
+// when it has not. A background refresh (the news cache) has no account in
+// scope, so it keeps using the server key.
+const feedKey = (provider) => userKeys.currentKey(provider);
 
 const TIMEOUT_MS = Number(process.env.FEED_TIMEOUT_MS || 8000);
 
@@ -29,7 +36,7 @@ const FEEDS = {
             const field = kind === 'hash' ? 'sha256_hash' : kind === 'domain' ? 'host' : 'url';
             const res = await axios.post(`${BASE.urlhaus}/${endpoint}/`, new URLSearchParams({ [field]: value }).toString(), {
                 timeout: TIMEOUT_MS,
-                headers: { 'Content-Type': 'application/x-www-form-urlencoded', ...(process.env.URLHAUS_API_KEY ? { 'Auth-Key': process.env.URLHAUS_API_KEY } : {}) },
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded', ...(feedKey('threatFeeds') ? { 'Auth-Key': feedKey('threatFeeds') } : {}) },
             });
             const data = res.data || {};
             const found = data.query_status === 'ok' || Boolean(data.urlhaus_reference);
@@ -49,7 +56,7 @@ const FEEDS = {
         async lookup(kind, value) {
             const res = await axios.post(`${BASE.malwarebazaar}/`, new URLSearchParams({ query: 'get_info', hash: value }).toString(), {
                 timeout: TIMEOUT_MS,
-                headers: { 'Content-Type': 'application/x-www-form-urlencoded', ...(process.env.MALWAREBAZAAR_API_KEY ? { 'Auth-Key': process.env.MALWAREBAZAAR_API_KEY } : {}) },
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded', ...(feedKey('threatFeeds') ? { 'Auth-Key': feedKey('threatFeeds') } : {}) },
             });
             const data = res.data || {};
             const found = data.query_status === 'ok' && Array.isArray(data.data) && data.data.length > 0;
@@ -86,12 +93,12 @@ const FEEDS = {
         name: 'AbuseIPDB',
         keyEnv: 'ABUSEIPDB_API_KEY',
         kinds: ['ip'],
-        configured: () => Boolean(process.env.ABUSEIPDB_API_KEY),
+        configured: () => Boolean(feedKey('abuseIpdb')),
         async lookup(kind, value) {
             const res = await axios.get(`${BASE.abuseipdb}/check`, {
                 timeout: TIMEOUT_MS,
                 params: { ipAddress: value, maxAgeInDays: 90 },
-                headers: { Key: process.env.ABUSEIPDB_API_KEY, Accept: 'application/json' },
+                headers: { Key: feedKey('abuseIpdb'), Accept: 'application/json' },
             });
             const d = res.data?.data || {};
             const score = Number(d.abuseConfidenceScore || 0);

@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { LockIcon, CheckCircleIcon, ExclamationIcon, DownloadIcon, CopyIcon } from './Icons'
-import { API_BASE } from '../lib/api'
+import { API_BASE, withSession } from '../lib/api'
 
 /**
  * Enrolment, in three steps: get the key, prove the app works, save the codes.
@@ -64,10 +64,10 @@ export default function TwoFactorSetup({ isOpen, onClose, token, onNotNow = null
     setLoading(true)
     setError('')
     try {
-      const response = await fetch(`${API_BASE}/2fa/initiate`, {
+      const response = await fetch(`${API_BASE}/2fa/initiate`, withSession({
         method: 'POST',
-        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-      })
+        headers: { 'Content-Type': 'application/json' },
+      }))
       const data = await response.json()
       if (!response.ok) throw new Error(data.error || 'Could not start the setup')
       setQrCode(data.qrCode)
@@ -91,11 +91,11 @@ export default function TwoFactorSetup({ isOpen, onClose, token, onNotNow = null
     setLoading(true)
     setError('')
     try {
-      const response = await fetch(`${API_BASE}/2fa/verify`, {
+      const response = await fetch(`${API_BASE}/2fa/verify`, withSession({
         method: 'POST',
-        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ token: verificationCode }),
-      })
+      }))
       const data = await response.json()
       if (!response.ok) throw new Error(data.error || 'Could not verify that code')
       if (Array.isArray(data.backupCodes) && data.backupCodes.length) setBackupCodes(data.backupCodes)

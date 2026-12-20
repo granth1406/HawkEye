@@ -1,5 +1,6 @@
 // server/controllers/twoFactorController.js
 const User = require('../models/User');
+const { setSessionCookie } = require('../utils/cookies');
 const bcrypt = require('bcryptjs');
 const {
   generateTwoFactorSecret,
@@ -313,8 +314,10 @@ exports.verify2FALogin = async (req, res) => {
       { expiresIn: '7d' }
     );
 
+    // The session goes into the httpOnly cookie, the same way /auth/login does
+    // it, so the second factor ends with one kind of session and not two.
+    setSessionCookie(res, authToken);
     res.json({
-      token: authToken,
       user: { id: user._id, name: user.name, email: user.email },
       usedBackupCode: Boolean(useBackupCode),
       backupCodesRemaining: (user.twoFactorBackupCodes || []).length,

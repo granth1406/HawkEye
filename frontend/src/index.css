@@ -255,3 +255,13 @@ body {
     transition: none;
   }
 }
+
+/* ---------------------------------------------------------------
+   Report page details
+   --------------------------------------------------------------- */
+details > summary::-webkit-details-marker {
+  display: none;
+}
+details > summary {
+  list-style: none;
+}
