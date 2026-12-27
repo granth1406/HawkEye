@@ -1,5 +1,15 @@
 # HawkEye
 
+<p align="center">
+  <img alt="React" src="https://img.shields.io/badge/React-18-20232A?style=flat-square&logo=react&logoColor=61DAFB">
+  <img alt="Vite" src="https://img.shields.io/badge/Vite-5-646CFF?style=flat-square&logo=vite&logoColor=white">
+  <img alt="Node.js" src="https://img.shields.io/badge/Node.js-18+-339933?style=flat-square&logo=nodedotjs&logoColor=white">
+  <img alt="Express" src="https://img.shields.io/badge/Express-5-000000?style=flat-square&logo=express&logoColor=white">
+  <img alt="MongoDB" src="https://img.shields.io/badge/MongoDB-Mongoose-47A248?style=flat-square&logo=mongodb&logoColor=white">
+  <img alt="Licence MIT" src="https://img.shields.io/badge/licence-MIT-3DA639?style=flat-square">
+</p>
+
+
 A security scanner web app: check files for malware, check URLs for phishing and
 malware, and check whether a password has appeared in a data breach. Accounts,
 scan history and two-factor authentication are included.
